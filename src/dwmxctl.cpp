@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include <ctime>
 
 static std::wstring DataDir() {
     wchar_t p[MAX_PATH];
@@ -51,15 +52,28 @@ static DWORD DwmPid() {
     return pid;
 }
 
-static HMODULE RemoteModule(DWORD pid, const wchar_t* name) {
+// Every load uses a fresh copy (bin\dwmx-<n>.dll): a previous copy may stay pinned, inert, inside dwm.exe.
+// Returns the copy whose engine is live: the newest dwmx-*.dll module.
+static HMODULE RemoteModule(DWORD pid, std::wstring* path = nullptr) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
     if (snap == INVALID_HANDLE_VALUE) return nullptr;
     MODULEENTRY32W me{ sizeof me };
     HMODULE r = nullptr;
+    std::wstring best;
     for (BOOL ok = Module32FirstW(snap, &me); ok; ok = Module32NextW(snap, &me))
-        if (_wcsicmp(me.szModule, name) == 0) r = me.hModule;
+        if (_wcsnicmp(me.szModule, L"dwmx-", 5) == 0 && _wcsicmp(me.szModule, best.c_str()) > 0) { best = me.szModule; r = me.hModule; if (path) *path = me.szExePath; }
     CloseHandle(snap);
     return r;
+}
+
+static bool EngineAlive() {
+    HANDLE m = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\dwmx-state-v1");
+    if (!m) return false;
+    auto v = (const LONG*)MapViewOfFile(m, FILE_MAP_READ, 0, 0, 16);
+    bool alive = v && v[2] != 0;   // DwmxShared::enginePid
+    if (v) UnmapViewOfFile(v);
+    CloseHandle(m);
+    return alive;
 }
 
 static DWORD RunRemote(HANDLE proc, void* fn, void* arg, DWORD timeout = 15000) {
@@ -104,6 +118,9 @@ static int Symbols() {
         { L"CTopLevelWindow::UpdateWindowVisuals" }, { L"CTopLevelWindow::GetWindowData" },
         { L"CWindowList::FindWindowDataByHwnd" }, { L"CWindowData::OnColorizationUpdated" },
         { L"CDesktopManager::s_pDesktopManagerInstance" }, { L"CDesktopManager::s_csDwmInstance" },
+        { L"CAcrylicSystemBackdropVisual::GetActiveBrush" }, { L"CMicaSystemBackdropVisual::GetActiveBrush" },
+        { L"CLightMicaSystemBackdropVisual::GetActiveBrush" }, { L"CTopLevelWindow::GetEffectiveSystemBackdropType" },
+        { L"CSystemBackdropVisual::SetState" },
     };
     g_want = &want;
     SymEnumSymbolsW(h, g_base, L"*", SymCb, nullptr);
@@ -193,10 +210,13 @@ static int Start() {
     EnableDebugPrivilege();
     DWORD pid = DwmPid();
     if (!pid) { wprintf(L"dwm.exe not found\n"); return 1; }
-    if (RemoteModule(pid, L"dwmx.dll")) { wprintf(L"already loaded in dwm.exe (pid %lu)\n", pid); return 0; }
+    if (RemoteModule(pid) && EngineAlive()) { wprintf(L"already running in dwm.exe (pid %lu)\n", pid); return 0; }
     HANDLE p = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
     if (!p) { wprintf(L"OpenProcess(dwm %lu): %lu - run elevated\n", pid, GetLastError()); return 1; }
-    std::wstring dll = DataDir() + L"\\dwmx.dll";
+    std::wstring bin = DataDir() + L"\\bin";
+    CreateDirectoryW(bin.c_str(), nullptr);
+    std::wstring dll = bin + L"\\dwmx-" + std::to_wstring(time(nullptr)) + L".dll";
+    if (!CopyFileW((DataDir() + L"\\dwmx.dll").c_str(), dll.c_str(), FALSE)) { wprintf(L"copy to %s: %lu\n", dll.c_str(), GetLastError()); return 1; }
     SIZE_T bytes = (dll.size() + 1) * sizeof(wchar_t);
     void* mem = VirtualAllocEx(p, nullptr, bytes, MEM_COMMIT, PAGE_READWRITE);
     WriteProcessMemory(p, mem, dll.c_str(), bytes, nullptr);
@@ -212,11 +232,12 @@ static int Start() {
 static int Stop() {
     EnableDebugPrivilege();
     DWORD pid = DwmPid();
-    HMODULE remote = pid ? RemoteModule(pid, L"dwmx.dll") : nullptr;
-    if (!remote) { wprintf(L"not loaded\n"); return 0; }
+    std::wstring remotePath;
+    HMODULE remote = pid ? RemoteModule(pid, &remotePath) : nullptr;
+    if (!remote || !EngineAlive()) { wprintf(L"not running\n"); return 0; }
     HANDLE p = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
     if (!p) { wprintf(L"OpenProcess: %lu\n", GetLastError()); return 1; }
-    HMODULE local = LoadLibraryExW((DataDir() + L"\\dwmx.dll").c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    HMODULE local = LoadLibraryExW(remotePath.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
     auto stop = (char*)GetProcAddress(local, "DwmxEngineStop");
     if (!stop) { wprintf(L"DwmxEngineStop export not found\n"); return 1; }
     void* remoteStop = (char*)remote + (stop - (char*)local);
@@ -224,14 +245,17 @@ static int Stop() {
     RunRemote(p, remoteStop, nullptr);
     RunRemote(p, (void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "FreeLibrary"), remote);
     CloseHandle(p);
-    wprintf(RemoteModule(pid, L"dwmx.dll") ? L"engine stopped, dll still mapped\n" : L"unloaded\n");
+    std::wstring still;
+    RemoteModule(pid, &still);
+    wprintf(still == remotePath ? L"engine stopped; dll stays mapped (pinned) until DWM restarts\n" : L"unloaded\n");
+    if (still != remotePath) DeleteFileW(remotePath.c_str());
     return 0;
 }
 
 static int Status() {
     EnableDebugPrivilege();
     DWORD pid = DwmPid();
-    wprintf(L"dwm.exe pid %lu, dwmx %s\n", pid, pid && RemoteModule(pid, L"dwmx.dll") ? L"loaded" : L"not loaded");
+    wprintf(L"dwm.exe pid %lu, dwmx %s\n", pid, EngineAlive() ? L"running" : L"not running");
     return 0;
 }
 

@@ -3,6 +3,7 @@
 #include "engine.h"
 #include "config.h"
 #include "shared.h"
+#include "material.h"
 #include "../third_party/minhook/include/MinHook.h"
 #include <d2d1.h>
 #include <psapi.h>
@@ -42,6 +43,11 @@ struct Syms {
     void* TreatAsActiveWindow;
     void* GetShadowParameters;
     void* UpdateWindowVisuals;
+    void* AcrylicGetActiveBrush;
+    void* MicaGetActiveBrush;
+    void* LightMicaGetActiveBrush;
+    void* GetEffectiveSystemBackdropType;
+    void* BackdropSetState;
     void* GetWindowData;
     void* FindWindowDataByHwnd;
     void* WindowDataOnColorizationUpdated;
@@ -61,6 +67,9 @@ using GetBorderColor_t = D2D1_COLOR_F*(__fastcall*)(void* tlw, D2D1_COLOR_F* out
 using TreatActive_t = bool(__fastcall*)(void* tlw);
 using GetShadowParams_t = void(__fastcall*)(int style, int dpi, float* radius, float* offsetY, float* opA, float* opB);
 using UpdateWindowVisuals_t = HRESULT(__fastcall*)(void* tlw, void* a2, void* a3, void* a4);
+using GetActiveBrush_t = void*(__fastcall*)(void* backdropVisual);
+using SetState_t = HRESULT(__fastcall*)(void* bv, int state, bool dark, bool animate);
+using GetBackdropType_t = int(__fastcall*)(void* tlw);
 using FindWD_t = void*(__fastcall*)(void* list, HWND hwnd);
 using WDOnColor_t = void(__fastcall*)(void* wd);
 
@@ -68,6 +77,9 @@ GetRadius_t o_GetRadius;
 GetBorderColor_t o_GetBorderColor;
 GetShadowParams_t o_GetShadowParams;
 UpdateWindowVisuals_t o_UpdateWindowVisuals;
+GetActiveBrush_t o_AcrylicBrush, o_MicaBrush, o_LightMicaBrush;
+GetBackdropType_t o_GetBackdropType;
+SetState_t o_SetState;
 
 // ---------- state ----------
 DwmxShared* g_shared;
@@ -80,6 +92,7 @@ SRWLOCK g_stateLock = SRWLOCK_INIT;
 std::unordered_map<HWND, DwmxValues> g_api;        // values set through the API
 std::unordered_map<DWORD, std::wstring> g_pidExe;  // pid -> lower-case exe name
 thread_local void* t_currentTlw;                   // window whose visuals are being updated on this thread
+std::unordered_map<void*, HWND> g_backdropOwner;   // CSystemBackdropVisual* -> window (guarded by g_stateLock)
 
 HWND HwndOf(void* tlw) {
     if (!tlw || g_layoutBad) return nullptr;
@@ -119,6 +132,9 @@ struct Effective {
     bool hasBorderInactive = false; DWORD borderInactive = 0;
     ShadowRule shadow;
     bool hasApiShadow = false; DWMX_SHADOW apiShadow{};
+    int backdrop = BACKDROP_STOCK;         // BACKDROP_*
+    bool backdropFromApi = false;
+    MaterialParams material;
 };
 
 bool Resolve(void* tlw, Effective* e) {
@@ -143,6 +159,9 @@ bool Resolve(void* tlw, Effective* e) {
     pick(&Rule::hasBorderInactive, &Rule::borderInactive, e->hasBorderInactive, e->borderInactive);
     e->shadow = g.shadow;
     if (app) e->shadow.Merge(app->shadow);
+    pick(&Rule::hasBackdrop, &Rule::backdrop, ex, e->backdrop);
+    e->material = g.material;
+    if (app && app->hasMaterial) e->material = app->material;
     auto it = g_api.find(h);
     if (it != g_api.end()) {
         const DwmxValues& v = it->second;
@@ -151,6 +170,16 @@ bool Resolve(void* tlw, Effective* e) {
         if ((v.mask & SLOT_BORDER) && v.border != DWMX_COLOR_DEFAULT) { e->hasBorder = true; e->border = v.border; }
         if ((v.mask & SLOT_BORDER_INACTIVE) && v.borderInactive != DWMX_COLOR_DEFAULT) { e->hasBorderInactive = true; e->borderInactive = v.borderInactive; }
         if (v.mask & SLOT_SHADOW) { e->hasApiShadow = true; e->apiShadow = v.shadow; }
+        if ((v.mask & SLOT_BACKDROP) && v.backdrop.kind != DWMXBD_DEFAULT) {
+            const DWMX_BACKDROP& b = v.backdrop;
+            e->backdrop = b.kind == DWMXBD_GLASS ? BACKDROP_GLASS : BACKDROP_NONE;
+            e->backdropFromApi = true;
+            if (b.blurRadius > 0) e->material.blur = b.blurRadius / 3;
+            if (b.saturation > 0) e->material.saturation = b.saturation;
+            if (b.tint != DWMX_COLOR_DEFAULT) e->material.tintDark = e->material.tintLight = b.tint;
+            if (b.luminosity >= 0) e->material.luminosity = b.luminosity;
+            if (b.grain >= 0) e->material.grain = b.grain;
+        }
     }
     ReleaseSRWLockExclusive(&g_stateLock);
     return !e->excluded;
@@ -217,6 +246,63 @@ HRESULT __fastcall Hk_UpdateWindowVisuals(void* tlw, void* a2, void* a3, void* a
     HRESULT hr = o_UpdateWindowVisuals(tlw, a2, a3, a4);
     t_currentTlw = prev;
     return hr;
+}
+
+// Which material applies to a backdrop visual (also records its owner window while a CTopLevelWindow is at hand).
+bool BackdropEffective(void* bv, Effective* e, HWND* owner) {
+    HWND h = nullptr;
+    if (t_currentTlw) {
+        h = HwndOf(t_currentTlw);
+        if (!h || !Resolve(t_currentTlw, e)) return false;
+        AcquireSRWLockExclusive(&g_stateLock);
+        g_backdropOwner[bv] = h;
+        ReleaseSRWLockExclusive(&g_stateLock);
+    } else {
+        AcquireSRWLockShared(&g_stateLock);
+        auto it = g_backdropOwner.find(bv);
+        if (it != g_backdropOwner.end()) h = it->second;
+        e->backdrop = g_config.global.hasBackdrop ? g_config.global.backdrop : BACKDROP_STOCK;
+        e->material = g_config.global.material;
+        ReleaseSRWLockShared(&g_stateLock);
+        if (!h) return false;
+    }
+    if (owner) *owner = h;
+    return true;
+}
+
+// Every CSystemBackdropVisual subclass returns its brush from a shared cache; we swap in the dwmx material.
+void* BackdropBrush(GetActiveBrush_t orig, void* bv) {
+    void* stock = orig(bv);
+    if (!g_enabled || !stock) return stock;
+    HWND h = nullptr;
+    Effective e;
+    if (!BackdropEffective(bv, &e, &h) || e.backdrop != BACKDROP_GLASS) return stock;
+    bool dark = *((bool*)bv + 0xb0);
+    void* mine = MaterialGetBrush(stock, dark, e.material);
+    if (g_debug) Log(L"backdrop %p dark=%d -> %s", h, dark, mine ? L"glass" : L"stock (material failed)");
+    return mine ? mine : stock;
+}
+void* __fastcall Hk_AcrylicBrush(void* bv) { return BackdropBrush(o_AcrylicBrush, bv); }
+void* __fastcall Hk_MicaBrush(void* bv) { return BackdropBrush(o_MicaBrush, bv); }
+void* __fastcall Hk_LightMicaBrush(void* bv) { return BackdropBrush(o_LightMicaBrush, bv); }
+
+// state 1 = active (material brush), 2 = inactive (solid fallback color), 3 = high contrast.
+HRESULT __fastcall Hk_SetState(void* bv, int state, bool dark, bool animate) {
+    if (g_enabled && state == 2) {
+        Effective e;
+        if (BackdropEffective(bv, &e, nullptr) && e.backdrop == BACKDROP_GLASS && e.material.inactive) state = 1;
+    }
+    return o_SetState(bv, state, dark, animate);
+}
+
+// DWMSBT_*: 0 auto, 1 none, 2 mica, 3 acrylic, 4 tabbed. The API can force a material onto any window.
+int __fastcall Hk_GetBackdropType(void* tlw) {
+    int t = o_GetBackdropType(tlw);
+    Effective e;
+    if (!Resolve(tlw, &e) || !e.backdropFromApi) return t;
+    if (e.backdrop == BACKDROP_NONE) return 1;
+    if (e.backdrop == BACKDROP_GLASS && t <= 1) return 3;
+    return t;
 }
 
 // ---------- refresh ----------
@@ -286,6 +372,9 @@ DWORD WINAPI Worker(void*) {
             RefreshAll();
         }
         for (HWND h : SyncApi()) RefreshWindow(h);
+        AcquireSRWLockExclusive(&g_stateLock);
+        for (auto it = g_backdropOwner.begin(); it != g_backdropOwner.end();) it = IsWindow(it->second) ? std::next(it) : g_backdropOwner.erase(it);
+        ReleaseSRWLockExclusive(&g_stateLock);
     }
     if (watch != INVALID_HANDLE_VALUE) FindCloseChangeNotification(watch);
     return 0;
@@ -321,6 +410,11 @@ bool ResolveSymbols() {
     S.TreatAsActiveWindow = Sym(udwm, sect, ini, L"CTopLevelWindow::TreatAsActiveWindow");
     S.GetShadowParameters = Sym(udwm, sect, ini, L"CWindowBorder::GetShadowParameters");
     S.UpdateWindowVisuals = Sym(udwm, sect, ini, L"CTopLevelWindow::UpdateWindowVisuals");
+    S.AcrylicGetActiveBrush = Sym(udwm, sect, ini, L"CAcrylicSystemBackdropVisual::GetActiveBrush");
+    S.MicaGetActiveBrush = Sym(udwm, sect, ini, L"CMicaSystemBackdropVisual::GetActiveBrush");
+    S.LightMicaGetActiveBrush = Sym(udwm, sect, ini, L"CLightMicaSystemBackdropVisual::GetActiveBrush");
+    S.GetEffectiveSystemBackdropType = Sym(udwm, sect, ini, L"CTopLevelWindow::GetEffectiveSystemBackdropType");
+    S.BackdropSetState = Sym(udwm, sect, ini, L"CSystemBackdropVisual::SetState");
     S.GetWindowData = Sym(udwm, sect, ini, L"CTopLevelWindow::GetWindowData");
     S.FindWindowDataByHwnd = Sym(udwm, sect, ini, L"CWindowList::FindWindowDataByHwnd");
     S.WindowDataOnColorizationUpdated = Sym(udwm, sect, ini, L"CWindowData::OnColorizationUpdated");
@@ -367,9 +461,9 @@ bool CreateSharedState() {
 
 
 bool EngineStart(HMODULE self) {
-    // Data dir = folder of this dll (installed to %ProgramData%\dwmx by dwmxctl).
+    // Data dir = %ProgramData%\dwmx (this dll runs from its bin\ subfolder).
     GetModuleFileNameW(self, g_dataDir, MAX_PATH);
-    if (wchar_t* s = wcsrchr(g_dataDir, L'\\')) *s = 0;
+    for (int i = 0; i < 2; i++) if (wchar_t* s = wcsrchr(g_dataDir, L'\\')) *s = 0;
     Log(L"engine starting in pid %lu", GetCurrentProcessId());
     if (!ResolveSymbols()) return false;
     if (!CreateSharedState()) return false;
@@ -377,7 +471,12 @@ bool EngineStart(HMODULE self) {
     bool ok = Hook(S.GetRadiusFromCornerStyle, (void*)Hk_GetRadius, (void**)&o_GetRadius, L"GetRadius")
            && Hook(S.GetRoundedBorderColor, (void*)Hk_GetBorderColor, (void**)&o_GetBorderColor, L"GetBorderColor")
            && Hook(S.GetShadowParameters, (void*)Hk_GetShadowParams, (void**)&o_GetShadowParams, L"GetShadowParams")
-           && Hook(S.UpdateWindowVisuals, (void*)Hk_UpdateWindowVisuals, (void**)&o_UpdateWindowVisuals, L"UpdateWindowVisuals");
+           && Hook(S.UpdateWindowVisuals, (void*)Hk_UpdateWindowVisuals, (void**)&o_UpdateWindowVisuals, L"UpdateWindowVisuals")
+           && Hook(S.AcrylicGetActiveBrush, (void*)Hk_AcrylicBrush, (void**)&o_AcrylicBrush, L"AcrylicBrush")
+           && Hook(S.MicaGetActiveBrush, (void*)Hk_MicaBrush, (void**)&o_MicaBrush, L"MicaBrush")
+           && Hook(S.LightMicaGetActiveBrush, (void*)Hk_LightMicaBrush, (void**)&o_LightMicaBrush, L"LightMicaBrush")
+           && Hook(S.BackdropSetState, (void*)Hk_SetState, (void**)&o_SetState, L"SetState")
+           && Hook(S.GetEffectiveSystemBackdropType, (void*)Hk_GetBackdropType, (void**)&o_GetBackdropType, L"GetBackdropType");
     if (!ok) { MH_Uninitialize(); return false; }
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) { Log(L"MH_EnableHook failed"); MH_Uninitialize(); return false; }
     g_enabled = true;
@@ -399,6 +498,15 @@ extern "C" __declspec(dllexport) DWORD WINAPI DwmxEngineStop(void*) {
     Sleep(300);                         // let any thread inside a detour leave it
     MH_Uninitialize();
     RefreshAll();
+    Sleep(200);
+    MaterialShutdown();
+    long live = MaterialLiveObjects();
+    if (live) {
+        // DWM still references effect objects implemented in this dll: stay mapped (inert) instead of crashing DWM.
+        HMODULE self;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR)&DwmxEngineStop, &self);
+        Log(L"%ld effect objects still referenced by DWM: dll pinned until DWM restarts", live);
+    }
     Log(L"engine stopped");
     return 0;
 }

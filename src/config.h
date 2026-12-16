@@ -2,6 +2,9 @@
 #include <windows.h>
 #include <string>
 #include <unordered_map>
+#include "material.h"
+
+enum { BACKDROP_STOCK = 0, BACKDROP_GLASS = 1, BACKDROP_NONE = 2 };
 
 struct ShadowRule {
     bool hasSize = false; float size = 1;               // multiplier of the blur radius
@@ -22,6 +25,8 @@ struct Rule {
     bool hasBorder = false; DWORD border = 0;
     bool hasBorderInactive = false; DWORD borderInactive = 0;
     ShadowRule shadow;
+    bool hasBackdrop = false; int backdrop = BACKDROP_STOCK;
+    bool hasMaterial = false; MaterialParams material;
 };
 
 struct Config {

@@ -5,9 +5,93 @@
 #include <windows.h>
 #include <cstdio>
 #include <cmath>
+#include <dwmapi.h>
 #include "../include/dwmx.h"
 
+static LRESULT CALLBACK GlassProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_PAINT) {   // black = transparent where the frame is extended: the backdrop shows through
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        FillRect(dc, &ps.rcPaint, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        EndPaint(h, &ps); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+// dwmxtest glass [stock]: a click-through, non-activating window with the whole client area as backdrop.
+static int Glass(bool stock, bool layered, int x, int y) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = GlassProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"dwmxglass";
+    RegisterClassW(&wc);
+    // Off-screen by default: DWM still builds the window's visuals, and nothing can click it.
+    DWORD ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | (layered ? WS_EX_TRANSPARENT | WS_EX_LAYERED : 0);
+    HWND h = CreateWindowExW(ex, wc.lpszClassName, L"dwmx glass", WS_OVERLAPPEDWINDOW, x, y, 620, 420, nullptr, nullptr, wc.hInstance, nullptr);
+    if (layered) SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA);
+    BOOL dark = TRUE; DwmSetWindowAttribute(h, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof dark);
+    int sbt = 3; DwmSetWindowAttribute(h, 38 /*DWMWA_SYSTEMBACKDROP_TYPE*/, &sbt, sizeof sbt);
+    MARGINS mg{ -1, -1, -1, -1 }; DwmExtendFrameIntoClientArea(h, &mg);
+    if (!stock) {
+        DWMX_BACKDROP b{ DWMXBD_GLASS, 0, 0, DWMX_COLOR_DEFAULT, -1, -1 };
+        wprintf(L"set BACKDROP %08lX\n", DwmxSetWindowAttribute(h, DWMXWA_BACKDROP, &b, sizeof b));
+    }
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    wprintf(L"hwnd %p\n", h);
+    DWORD until = GetTickCount() + 3000;
+    MSG m;
+    while (GetTickCount() < until) { while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(10); }
+    DestroyWindow(h);
+    return 0;
+}
+
+// dwmxtest demo: an ordinary window for looking at the material. G = toggle dwmx glass / stock acrylic, Esc = close.
+static bool g_demoGlass = true;
+static void DemoApply(HWND h) {
+    DWMX_BACKDROP b{ g_demoGlass ? (DWORD)DWMXBD_GLASS : (DWORD)DWMXBD_DEFAULT, 0, 0, DWMX_COLOR_DEFAULT, -1, -1 };
+    DwmxSetWindowAttribute(h, DWMXWA_BACKDROP, &b, sizeof b);
+    SetWindowTextW(h, g_demoGlass ? L"dwmx glass  (G = stock acrylic)" : L"stock acrylic  (G = dwmx glass)");
+}
+static LRESULT CALLBACK DemoProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_KEYDOWN:
+        if (w == 'G') { g_demoGlass = !g_demoGlass; DemoApply(h); InvalidateRect(h, nullptr, TRUE); }
+        if (w == VK_ESCAPE) DestroyWindow(h);
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        RECT rc; GetClientRect(h, &rc);
+        FillRect(dc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        EndPaint(h, &ps); return 0;
+    }
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static int Demo() {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DemoProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"dwmxdemo";
+    RegisterClassW(&wc);
+    HWND h = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 760, 480, nullptr, nullptr, wc.hInstance, nullptr);
+    BOOL dark = TRUE; DwmSetWindowAttribute(h, 20, &dark, sizeof dark);
+    int sbt = 3; DwmSetWindowAttribute(h, 38, &sbt, sizeof sbt);
+    MARGINS mg{ -1, -1, -1, -1 }; DwmExtendFrameIntoClientArea(h, &mg);
+    if (DwmxIsEngineRunning(nullptr) != S_OK) MessageBoxW(h, L"dwmx engine is not running", L"dwmx", MB_ICONWARNING);
+    DemoApply(h);
+    ShowWindow(h, SW_SHOW);
+    MSG m;
+    while (GetMessageW(&m, nullptr, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageW(&m); }
+    return 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
+    if (argc > 1 && wcscmp(argv[1], L"demo") == 0) return Demo();
+    // dwmxtest glass [stock|glass] [layered] [x y]
+    if (argc > 1 && wcscmp(argv[1], L"glass") == 0)
+        return Glass(argc > 2 && wcscmp(argv[2], L"stock") == 0, argc > 3 && wcscmp(argv[3], L"layered") == 0,
+                     argc > 5 ? _wtoi(argv[4]) : -4000, argc > 5 ? _wtoi(argv[5]) : -4000);
     bool show = argc > 1 && wcscmp(argv[1], L"show") == 0;
     WNDCLASSW wc{};
     wc.lpfnWndProc = DefWindowProcW;

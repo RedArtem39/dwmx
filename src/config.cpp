@@ -10,6 +10,14 @@
 //   shadow_opacity = 1.0          multiplier, active windows
 //   shadow_opacity_inactive = 1.0 multiplier, inactive windows
 //   excluded = 1                  leave this program to stock DWM
+//   backdrop = glass | stock      glass replaces Mica/Acrylic of windows that use a system backdrop
+//   glass_blur = 90               visible blur radius in px
+//   glass_saturation = 1.7
+//   glass_tint_dark = #161A222A   #RRGGBBAA, alpha = tint strength (dark theme windows)
+//   glass_tint_light = #F4F6FA40
+//   glass_luminosity = 0.10       lift toward the theme base color
+//   glass_grain = 0.025
+//   glass_inactive = 1            keep the glass on inactive windows (stock: solid color)
 #include "config.h"
 #include <cwchar>
 #include <cwctype>
@@ -54,6 +62,19 @@ static Rule ReadRule(const wchar_t* sect, const wchar_t* ini) {
     if (Float(Get(sect, L"shadow_offset", ini), &f)) { r.shadow.hasOffset = true; r.shadow.offset = f; }
     if (Float(Get(sect, L"shadow_opacity", ini), &f) && f >= 0) { r.shadow.hasOpacityActive = true; r.shadow.opacityActive = f; }
     if (Float(Get(sect, L"shadow_opacity_inactive", ini), &f) && f >= 0) { r.shadow.hasOpacityInactive = true; r.shadow.opacityInactive = f; }
+    std::wstring b = Get(sect, L"backdrop", ini);
+    if (_wcsicmp(b.c_str(), L"glass") == 0) { r.hasBackdrop = true; r.backdrop = BACKDROP_GLASS; }
+    else if (_wcsicmp(b.c_str(), L"stock") == 0) { r.hasBackdrop = true; r.backdrop = BACKDROP_STOCK; }
+    MaterialParams& m = r.material;
+    bool any = false;
+    if (Float(Get(sect, L"glass_blur", ini), &f) && f > 0) { m.blur = f / 3; any = true; }
+    if (Float(Get(sect, L"glass_saturation", ini), &f) && f >= 0) { m.saturation = f; any = true; }
+    any |= Color(Get(sect, L"glass_tint_dark", ini), &m.tintDark);
+    any |= Color(Get(sect, L"glass_tint_light", ini), &m.tintLight);
+    if (Float(Get(sect, L"glass_luminosity", ini), &f) && f >= 0) { m.luminosity = f; any = true; }
+    if (Float(Get(sect, L"glass_grain", ini), &f) && f >= 0) { m.grain = f; any = true; }
+    if (Float(Get(sect, L"glass_inactive", ini), &f)) { m.inactive = f != 0; any = true; }
+    r.hasMaterial = any;
     return r;
 }
 

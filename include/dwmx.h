@@ -37,13 +37,15 @@ typedef enum DWMX_BACKDROP_KIND {
     DWMXBD_GLASS = 2,      // dwmx material: wide high-quality blur + tint + luminosity + grain
 } DWMX_BACKDROP_KIND;
 
+// The material shows wherever DWM draws the window's system backdrop: the title bar, or the whole window when the
+// app extends the frame into the client area (DwmExtendFrameIntoClientArea -1) and paints its client transparent.
 typedef struct DWMX_BACKDROP {
     DWORD kind;            // DWMX_BACKDROP_KIND
-    float blurRadius;      // DIPs
-    float saturation;      // 1 = unchanged
-    DWORD tint;            // ARGB, alpha = tint strength
-    float luminosity;      // 0..1 white/black lift
-    float grain;           // 0..1 noise amount
+    float blurRadius;      // visible blur radius in px; <= 0 = dwmx.ini / default (90)
+    float saturation;      // 1 = unchanged; <= 0 = default (1.7)
+    DWORD tint;            // ARGB, alpha = tint strength; DWMX_COLOR_DEFAULT = theme default
+    float luminosity;      // 0..1 lift toward the theme base color; < 0 = default
+    float grain;           // 0..1 noise amount; < 0 = default
 } DWMX_BACKDROP;
 
 typedef struct DWMX_ANIMATIONS {
