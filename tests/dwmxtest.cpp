@@ -308,6 +308,40 @@ static int WobbleShot() {
     return 0;
 }
 
+// dwmxtest behind <class>: a big black/white checker placed right below a window in z-order (non-activating, no
+// input), for 1.5 s, and dumps the composed screen under that window to DWMX_DUMP\\behind.bmp.
+static LRESULT CALLBACK BigCheckerProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_NCHITTEST) return HTTRANSPARENT;
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        RECT rc; GetClientRect(h, &rc);
+        for (int y = 0; y < rc.bottom; y += 120) for (int x = 0; x < rc.right; x += 120) { RECT c{ x, y, x + 120, y + 120 }; FillRect(dc, &c, (HBRUSH)GetStockObject(((x + y) / 120) & 1 ? WHITE_BRUSH : BLACK_BRUSH)); }
+        EndPaint(h, &ps); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static int Behind(const wchar_t* cls) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    HWND target = FindWindowW(cls, nullptr);
+    if (!target) { wprintf(L"no window\n"); return 1; }
+    RECT r; DwmGetWindowAttribute(target, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof r);
+    WNDCLASSW wc{}; wc.lpfnWndProc = BigCheckerProc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"dwmxbigchecker"; RegisterClassW(&wc);
+    HWND h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED, wc.lpszClassName, L"", WS_POPUP, r.left - 100, r.top - 100, r.right - r.left + 200, r.bottom - r.top + 200, nullptr, nullptr, wc.hInstance, nullptr);
+    SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA);
+    SetWindowPos(h, target, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    DWORD end = GetTickCount() + 1200;
+    while (GetTickCount() < end) { MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(5); }
+    Dup dup; if (!dup.Init()) return 1;
+    wchar_t dir[MAX_PATH]{}, file[MAX_PATH];
+    GetEnvironmentVariableW(L"DWMX_DUMP", dir, MAX_PATH);
+    swprintf_s(file, L"%s\\behind.bmp", dir);
+    dup.dumpPath = file;
+    int n = -1; for (int i = 0; i < 100 && n < 0; i++) { InvalidateRect(h, nullptr, FALSE); UpdateWindow(h); n = dup.Frame(0, 0, 0); }
+    wprintf(L"frame %d,%d-%d,%d\n", r.left, r.top, r.right, r.bottom);
+    DestroyWindow(h);
+    return 0;
+}
+
 static int AnimShot() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     Dup dup;
@@ -353,6 +387,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc > 1 && wcscmp(argv[1], L"drag") == 0) return Drag();
     if (argc > 1 && wcscmp(argv[1], L"shadow") == 0) return ShadowProbe();
     if (argc > 1 && wcscmp(argv[1], L"wobble") == 0) return WobbleShot();
+    if (argc > 2 && wcscmp(argv[1], L"behind") == 0) return Behind(argv[2]);
     if (argc > 1 && wcscmp(argv[1], L"edge") == 0) {   // dwmxtest edge <class>: shadow profile right of an existing window
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         HWND h = FindWindowW(argc > 2 ? argv[2] : L"CabinetWClass", nullptr);

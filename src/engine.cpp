@@ -6,6 +6,7 @@
 #include "material.h"
 #include "animation.h"
 #include "genie.h"
+#include "blur.h"
 #include "../third_party/minhook/include/MinHook.h"
 #include <d2d1.h>
 #include <psapi.h>
@@ -292,7 +293,7 @@ void* __fastcall Hk_LightMicaBrush(void* bv) { return BackdropBrush(o_LightMicaB
 HRESULT __fastcall Hk_SetState(void* bv, int state, bool dark, bool animate) {
     if (g_enabled && state == 2) {
         Effective e;
-        if (BackdropEffective(bv, &e, nullptr) && e.backdrop == BACKDROP_GLASS && e.material.inactive) state = 1;
+        if (BackdropEffective(bv, &e, nullptr) && e.material.inactive) state = 1;   // glass_inactive: any backdrop stays live
     }
     return o_SetState(bv, state, dark, animate);
 }
@@ -385,6 +386,12 @@ DWORD WINAPI Worker(void*) {
             GetPrivateProfileStringW(L"animations", L"wobbly_restore", L"35", fv, 32, ini); gc.wobblyRestore = (float)_wtof(fv);
             GetPrivateProfileStringW(L"animations", L"wobbly_damping", L"9", fv, 32, ini); gc.wobblyDamping = (float)_wtof(fv);
             GenieSetConfig(gc);
+            BlurConfig bc;
+            wchar_t bv[32]; GetPrivateProfileStringW(L"blur", L"kawase", L"on", bv, 32, ini);
+            bc.enabled = _wcsicmp(bv, L"off") != 0 && _wcsicmp(bv, L"0") != 0;
+            bc.log = GetPrivateProfileIntW(L"blur", L"debug", 0, ini) != 0;
+            GetPrivateProfileStringW(L"blur", L"strength", L"1", bv, 32, ini); bc.strength = (float)_wtof(bv);
+            BlurSetConfig(bc);
             ReleaseSRWLockExclusive(&g_stateLock);
             Log(L"config loaded: %zu app rules", g_config.apps.size());
             RefreshAll();
@@ -529,6 +536,8 @@ bool EngineStart(HMODULE self) {
             S.DesktopManagerInstance, S.DwmInstanceLock };
         if (MH_STATUS st = MH_OK; GenieStart(gs, [](void* t, void* d, void** o, const wchar_t* n) { return Hook(t, d, o, n) && MH_EnableHook(t) == MH_OK; })) Log(L"genie ready");
         else { (void)st; Log(L"genie unavailable"); }
+        if (BlurStart(ini, [](void* t, void* d, void** o, const wchar_t* n) { return Hook(t, d, o, n) && MH_EnableHook(t) == MH_OK; })) Log(L"blur ready");
+        else Log(L"blur unavailable");
     }
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_worker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
@@ -543,6 +552,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI DwmxEngineStop(void*) {
     if (g_shared) InterlockedExchange(&g_shared->enginePid, 0);
     g_enabled = false;
     if (g_stopEvent) { SetEvent(g_stopEvent); WaitForSingleObject(g_worker, 5000); }
+    BlurStop();
     GenieStop();
     AnimStop();
     RefreshAll();                       // stock look back while hooks still pass through

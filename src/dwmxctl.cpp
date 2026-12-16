@@ -97,41 +97,21 @@ static BOOL CALLBACK SymCb(PSYMBOL_INFOW s, ULONG, PVOID) {
     return TRUE;
 }
 
-static int Symbols() {
-    std::wstring dir = DataDir();
-    std::wstring self = SelfDir();
-    // Prefer the dbghelp/symsrv next to us (Windows Kits copies); system dbghelp lacks symsrv.
-    SetDllDirectoryW(self.c_str());
+// Resolves the wanted names in one system DLL and writes them to symbols.ini under [<dll>-<timestamp>-<size>].
+static int ResolveModule(HANDLE h, const std::wstring& dir, const wchar_t* dll, std::vector<Want>& want) {
     wchar_t sysdir[MAX_PATH]; GetSystemDirectoryW(sysdir, MAX_PATH);
-    std::wstring udwm = std::wstring(sysdir) + L"\\uDWM.dll";
-    std::wstring sp = L"srv*" + dir + L"\\symcache*https://msdl.microsoft.com/download/symbols";
-    HANDLE h = GetCurrentProcess();
-    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_FAVOR_COMPRESSED);
-    if (!SymInitializeW(h, sp.c_str(), FALSE)) { wprintf(L"SymInitialize: %lu\n", GetLastError()); return 1; }
-    g_base = SymLoadModuleExW(h, nullptr, udwm.c_str(), nullptr, 0x10000000, 0, nullptr, 0);
-    if (!g_base) { wprintf(L"SymLoadModule: %lu\n", GetLastError()); return 1; }
-    IMAGEHLP_MODULEW64 mi{ sizeof mi };
-    SymGetModuleInfoW64(h, g_base, &mi);
-    std::vector<Want> want = {
-        { L"CTopLevelWindow::GetRadiusFromCornerStyle" }, { L"CTopLevelWindow::GetRoundedBorderColor" },
-        { L"CTopLevelWindow::TreatAsActiveWindow" }, { L"CWindowBorder::GetShadowParameters" },
-        { L"CTopLevelWindow::UpdateWindowVisuals" }, { L"CTopLevelWindow::GetWindowData" },
-        { L"CWindowList::FindWindowDataByHwnd" }, { L"CWindowData::OnColorizationUpdated" },
-        { L"CDesktopManager::s_pDesktopManagerInstance" }, { L"CDesktopManager::s_csDwmInstance" },
-        { L"CAcrylicSystemBackdropVisual::GetActiveBrush" }, { L"CMicaSystemBackdropVisual::GetActiveBrush" },
-        { L"CLightMicaSystemBackdropVisual::GetActiveBrush" }, { L"CTopLevelWindow::GetEffectiveSystemBackdropType" },
-        { L"CSystemBackdropVisual::SetState" },
-        { L"CTopLevelWindow3D::CreateTransformMatrix" }, { L"CTopLevelWindow3D::EnsureSecondaryWindowRepresentation" }, { L"CTopLevelWindow3D::GetAnimationIds" }, { L"CVisual::SendSetOpacity" }, { L"CTopLevelWindow3D::EnsureRenderData" }, { L"CDrawBitmapInstruction::Create" }, { L"CCachedVisualImageProxy::Update" }, { L"CVisualProxy::SetClip" }, { L"CTopLevelWindow3D::OnOffsetUpdated" }, { L"CTopLevelWindow3D::StartAnimation" }, { L"CTopLevelWindow3D::ValidateVisual" }, { L"CDesktopManager::RegisterForGlobalTimeChangeNotification" }, { L"CDesktopManager::UnregisterForGlobalTimeChangeNotification" }, { L"CTopLevelWindow::ShowWindow" }, { L"CCompositor::CreateMeshGeometry2dProxy" }, { L"CMeshGeometry2dProxy::Update" }, { L"CCompositor::CreateGeometry2dGroupProxy" }, { L"CGeometry2dGroupProxy::Update" }, { L"CDrawMesh2DInstruction::Create" }, { L"CRenderDataVisual::ClearInstructions" }, { L"CBaseObject::Release" },
-    };
+    std::wstring path = std::wstring(sysdir) + L"\\" + dll;
+    g_base = SymLoadModuleExW(h, nullptr, path.c_str(), nullptr, 0x10000000, 0, nullptr, 0);
+    if (!g_base) { wprintf(L"SymLoadModule %s: %lu\n", dll, GetLastError()); return 1; }
     g_want = &want;
     SymEnumSymbolsW(h, g_base, L"*", SymCb, nullptr);
-    SymCleanup(h);
-
+    SymUnloadModule64(h, g_base);
     // Section name must match what the engine computes from the loaded module.
-    HMODULE m = LoadLibraryExW(udwm.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    HMODULE m = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
     auto nt = (IMAGE_NT_HEADERS*)((char*)m + ((IMAGE_DOS_HEADER*)m)->e_lfanew);
-    wchar_t sect[64];
-    swprintf(sect, 64, L"udwm.dll-%08X-%08X", nt->FileHeader.TimeDateStamp, nt->OptionalHeader.SizeOfImage);
+    wchar_t sect[64], low[32];
+    wcscpy_s(low, dll); _wcslwr_s(low);
+    swprintf(sect, 64, L"%s-%08X-%08X", low, nt->FileHeader.TimeDateStamp, nt->OptionalHeader.SizeOfImage);
     FreeLibrary(m);
     std::wstring ini = dir + L"\\symbols.ini";
     WritePrivateProfileStringW(sect, nullptr, nullptr, ini.c_str());
@@ -143,6 +123,35 @@ static int Symbols() {
         wprintf(L"  %-48s %s%s\n", w.name, v, w.count > 1 ? L"  (overloaded, first taken)" : L"");
     }
     wprintf(L"[%s] -> %s\n", sect, ini.c_str());
+    return missing;
+}
+
+static int Symbols() {
+    std::wstring dir = DataDir();
+    std::wstring self = SelfDir();
+    // Prefer the dbghelp/symsrv next to us (Windows Kits copies); system dbghelp lacks symsrv.
+    SetDllDirectoryW(self.c_str());
+    std::wstring sp = L"srv*" + dir + L"\\symcache*https://msdl.microsoft.com/download/symbols";
+    HANDLE h = GetCurrentProcess();
+    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_FAVOR_COMPRESSED);
+    if (!SymInitializeW(h, sp.c_str(), FALSE)) { wprintf(L"SymInitialize: %lu\n", GetLastError()); return 1; }
+    std::vector<Want> udwm = {
+        { L"CTopLevelWindow::GetRadiusFromCornerStyle" }, { L"CTopLevelWindow::GetRoundedBorderColor" },
+        { L"CTopLevelWindow::TreatAsActiveWindow" }, { L"CWindowBorder::GetShadowParameters" },
+        { L"CTopLevelWindow::UpdateWindowVisuals" }, { L"CTopLevelWindow::GetWindowData" },
+        { L"CWindowList::FindWindowDataByHwnd" }, { L"CWindowData::OnColorizationUpdated" },
+        { L"CDesktopManager::s_pDesktopManagerInstance" }, { L"CDesktopManager::s_csDwmInstance" },
+        { L"CAcrylicSystemBackdropVisual::GetActiveBrush" }, { L"CMicaSystemBackdropVisual::GetActiveBrush" },
+        { L"CLightMicaSystemBackdropVisual::GetActiveBrush" }, { L"CTopLevelWindow::GetEffectiveSystemBackdropType" },
+        { L"CSystemBackdropVisual::SetState" },
+        { L"CTopLevelWindow3D::CreateTransformMatrix" }, { L"CTopLevelWindow3D::EnsureSecondaryWindowRepresentation" }, { L"CTopLevelWindow3D::GetAnimationIds" }, { L"CVisual::SendSetOpacity" }, { L"CTopLevelWindow3D::EnsureRenderData" }, { L"CDrawBitmapInstruction::Create" }, { L"CCachedVisualImageProxy::Update" }, { L"CVisualProxy::SetClip" }, { L"CTopLevelWindow3D::OnOffsetUpdated" }, { L"CTopLevelWindow3D::StartAnimation" }, { L"CTopLevelWindow3D::ValidateVisual" }, { L"CDesktopManager::RegisterForGlobalTimeChangeNotification" }, { L"CDesktopManager::UnregisterForGlobalTimeChangeNotification" }, { L"CTopLevelWindow::ShowWindow" }, { L"CCompositor::CreateMeshGeometry2dProxy" }, { L"CMeshGeometry2dProxy::Update" }, { L"CCompositor::CreateGeometry2dGroupProxy" }, { L"CGeometry2dGroupProxy::Update" }, { L"CDrawMesh2DInstruction::Create" }, { L"CRenderDataVisual::ClearInstructions" }, { L"CBaseObject::Release" },
+    };
+    std::vector<Want> core = {
+        { L"CExternalEffectGraph::Render" }, { L"CBlurRenderingGraph::`vftable'" },
+        { L"CDrawListBitmap::GetShaderResourceView" }, { L"CDrawingContext::FlushD2D" },
+    };
+    int missing = ResolveModule(h, dir, L"uDWM.dll", udwm) + ResolveModule(h, dir, L"dwmcore.dll", core);
+    SymCleanup(h);
     return missing ? 1 : 0;
 }
 
