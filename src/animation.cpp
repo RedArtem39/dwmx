@@ -46,7 +46,8 @@ void LogTransform(int sb, int target, DWORD idx, const TA_TRANSFORM* t, const wc
 }
 
 enum { SB_MINIMIZE = 94, SB_RESTORE = 95, SB_OPEN = 100, SB_CLOSE = 101 };
-enum { TF_BASE = 0x4D00 };   // our timing function ids: TF_BASE + storyboard*2 (+1 = fade curve)
+enum { TF_BASE = 0x4D00 };
+volatile LONG g_tfMinimize = -1, g_tfRestore = -1;   // DWM's timing ids for those storyboards (seen in GetTransform)   // our timing function ids: TF_BASE + storyboard*2 (+1 = fade curve)
 
 const AnimSpec* SpecFor(const AnimConfig& c, int sb) {
     switch (sb) {
@@ -125,9 +126,10 @@ HRESULT WINAPI Hk_GetTransform(HTHEME th, int sb, int target, DWORD idx, TA_TRAN
     } else if (s && s->mode == 2 && (sb == SB_OPEN || sb == SB_CLOSE)) {
         CustomTransform(c, sb, *s, idx, t, cb);
     } else if (s && s->mode == 2) {                // minimize/restore: our timing on DWM's path
+        // The timing id must stay DWM's (this path indexes a table with it); its curve is swapped in Hk_GetTiming.
         t->dwStartTime = 0;
         t->dwDurationTime = Scaled(c, s->duration);
-        if (t->eTransformType != TATT_OPACITY) t->dwTimingFunctionId = TF_BASE + sb * 2;
+        if (t->eTransformType != TATT_OPACITY) InterlockedExchange(sb == SB_MINIMIZE ? &g_tfMinimize : &g_tfRestore, (LONG)t->dwTimingFunctionId);
     } else if (c.durationScale != 1.f) {
         t->dwStartTime = Scaled(c, t->dwStartTime);
         t->dwDurationTime = Scaled(c, t->dwDurationTime);
@@ -137,10 +139,15 @@ HRESULT WINAPI Hk_GetTransform(HTHEME th, int sb, int target, DWORD idx, TA_TRAN
 }
 
 HRESULT WINAPI Hk_GetTiming(HTHEME th, int id, TA_TIMINGFUNCTION* f, DWORD cb, DWORD* cbOut) {
-    if (g_on && id >= TF_BASE && id < TF_BASE + 512 && f && cb >= sizeof(TA_CUBIC_BEZIER)) {
+    int mapped = id == g_tfMinimize ? TF_BASE + SB_MINIMIZE * 2 : id == g_tfRestore ? TF_BASE + SB_RESTORE * 2 : id;
+    if (mapped != id) {
         AnimConfig c = Cfg();
-        int sb = (id - TF_BASE) / 2;
-        bool fadeCurve = (id - TF_BASE) & 1;
+        if (SpecFor(c, mapped == TF_BASE + SB_MINIMIZE * 2 ? SB_MINIMIZE : SB_RESTORE)->mode != 2) mapped = id;
+    }
+    if (g_on && mapped >= TF_BASE && mapped < TF_BASE + 512 && f && cb >= sizeof(TA_CUBIC_BEZIER)) {
+        AnimConfig c = Cfg();
+        int sb = (mapped - TF_BASE) / 2;
+        bool fadeCurve = (mapped - TF_BASE) & 1;
         const AnimSpec* s = SpecFor(c, sb);
         auto b = (TA_CUBIC_BEZIER*)f;
         b->header.eTimingFunctionType = TTFT_CUBIC_BEZIER;
@@ -253,8 +260,8 @@ AnimConfig AnimLoadConfig(const wchar_t* ini) {
     // dwmx defaults for "custom": a soft rise on open, a quick sink on close.
     c.open = { 0, 0.90f, 0, 340, 170, { 0.16f, 1, 0.3f, 1 } };
     c.close = { 0, 0.94f, 0, 190, 150, { 0.4f, 0, 0.7f, 0.2f } };
-    c.minimize = { 0, 1, 1, 260, 0, { 0.35f, 0, 0.15f, 1 } };
-    c.restore = { 0, 1, 1, 320, 0, { 0.16f, 1, 0.3f, 1 } };
+    c.minimize = { 0, 1, 1, 420, 0, { 0.5f, 0, 0.3f, 1 } };
+    c.restore = { 0, 1, 1, 420, 0, { 0.25f, 0.8f, 0.3f, 1 } };
     ReadSpec(ini, L"open", &c.open);
     ReadSpec(ini, L"close", &c.close);
     ReadSpec(ini, L"minimize", &c.minimize);

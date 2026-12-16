@@ -104,7 +104,88 @@ static int Anim(int x, int y) {
     return 0;
 }
 
+// dwmxtest animshot: show, then minimize a visible topmost window; reads real composed frames (DXGI desktop
+// duplication) and prints how much of the window's magenta is on screen per frame.
+#include <d3d11.h>
+#include <dxgi1_2.h>
+struct Dup {
+    ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr; IDXGIOutputDuplication* dup = nullptr; ID3D11Texture2D* staging = nullptr;
+    int ox = 0, oy = 0;
+    bool Init() {
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) return false;
+        IDXGIDevice* dd; dev->QueryInterface(&dd); IDXGIAdapter* ad; dd->GetAdapter(&ad); IDXGIOutput* out; if (FAILED(ad->EnumOutputs(0, &out))) return false;
+        DXGI_OUTPUT_DESC od; out->GetDesc(&od); ox = od.DesktopCoordinates.left; oy = od.DesktopCoordinates.top;
+        IDXGIOutput1* o1; out->QueryInterface(&o1);
+        return SUCCEEDED(o1->DuplicateOutput(dev, &dup));
+    }
+    // Bounding box of magenta pixels over the whole output (step 4 px); returns pixel count, -1 = no new frame.
+    RECT box{};
+    int Frame(int, int, int) {
+        DXGI_OUTDUPL_FRAME_INFO fi; IDXGIResource* res;
+        if (FAILED(dup->AcquireNextFrame(20, &fi, &res))) return -1;
+        ID3D11Texture2D* tex; res->QueryInterface(&tex);
+        if (!staging) { D3D11_TEXTURE2D_DESC d; tex->GetDesc(&d); d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ; d.MiscFlags = 0; dev->CreateTexture2D(&d, nullptr, &staging); }
+        ctx->CopyResource(staging, tex);
+        D3D11_MAPPED_SUBRESOURCE m; int n = 0;
+        if (SUCCEEDED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m))) {
+            D3D11_TEXTURE2D_DESC d; staging->GetDesc(&d);
+            box = { 1 << 30, 1 << 30, -1, -1 };
+            for (UINT y = 0; y < d.Height; y += 4) {
+                auto row = (const BYTE*)m.pData + y * m.RowPitch;
+                for (UINT x = 0; x < d.Width; x += 4) {
+                    const BYTE* p = row + x * 4;
+                    if (p[2] > 200 && p[1] < 60 && p[0] > 200) {
+                        n++;
+                        box.left = min(box.left, (LONG)x); box.top = min(box.top, (LONG)y); box.right = max(box.right, (LONG)x); box.bottom = max(box.bottom, (LONG)y);
+                    }
+                }
+            }
+            ctx->Unmap(staging, 0);
+        }
+        tex->Release(); res->Release(); dup->ReleaseFrame();
+        return n;
+    }
+};
+
+static int AnimShot() {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    Dup dup;
+    if (!dup.Init()) { wprintf(L"desktop duplication unavailable\n"); return 1; }
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hbrBackground = CreateSolidBrush(RGB(255, 0, 255));
+    wc.lpszClassName = L"dwmxanimshot";
+    RegisterClassW(&wc);
+    const int X = 980, Y = 520, W = 600, H = 400;
+    HWND h = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOPMOST, wc.lpszClassName, L"dwmx animshot", WS_OVERLAPPEDWINDOW, X, Y, W, H, nullptr, nullptr, wc.hInstance, nullptr);
+    auto watch = [&](const wchar_t* what, int cmd) {
+        LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
+        ShowWindow(h, cmd);
+        int frames = 0, partial = 0, last = -2;
+        for (;;) {
+            MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+            QueryPerformanceCounter(&b);
+            double ms = (b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart;
+            if (ms > 800) break;
+            int n = dup.Frame(X - 200, X + W + 200, Y + H / 2);
+            if (n < 0) continue;
+            frames++;
+            const int full = (W / 4) * (H / 4) * 8 / 10;   // client area is a bit smaller than the window
+            if (n > 20 && n < full) partial++;
+            if (n != last) { wprintf(L"  %s %6.1f ms  px=%6d  box %d,%d - %d,%d\n", what, ms, n, dup.box.left, dup.box.top, dup.box.right, dup.box.bottom); last = n; }
+        }
+        wprintf(L"%s: %d frames, %d in between\n", what, frames, partial);
+    };
+    watch(L"open", SW_SHOWNOACTIVATE);
+    watch(L"minimize", SW_SHOWMINNOACTIVE);
+    watch(L"restore", SW_SHOWNOACTIVATE);
+    DestroyWindow(h);
+    return 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
+    if (argc > 1 && wcscmp(argv[1], L"animshot") == 0) return AnimShot();
     if (argc > 1 && wcscmp(argv[1], L"anim") == 0) return Anim(argc > 3 ? _wtoi(argv[2]) : -4000, argc > 3 ? _wtoi(argv[3]) : -4000);
     if (argc > 1 && wcscmp(argv[1], L"demo") == 0) return Demo();
     // dwmxtest glass [stock|glass] [layered] [x y]

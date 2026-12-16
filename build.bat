@@ -11,7 +11,7 @@ set MH=third_party\minhook\src\hook.c third_party\minhook\src\buffer.c third_par
 
 cl %CF% /LD src\dllmain.cpp src\engine.cpp src\config.cpp src\api.cpp src\material.cpp src\animation.cpp %MH% /Fe:out\dwmx.dll /link user32.lib advapi32.lib d3d11.lib d2d1.lib dxguid.lib windowsapp.lib uxtheme.lib || exit /b 1
 cl %CF% src\dwmxctl.cpp /Fe:out\dwmxctl.exe /link dbghelp.lib advapi32.lib || exit /b 1
-cl %CF% tests\dwmxtest.cpp /Fe:out\dwmxtest.exe /link out\dwmx.lib user32.lib gdi32.lib dwmapi.lib || exit /b 1
+cl %CF% tests\dwmxtest.cpp /Fe:out\dwmxtest.exe /link out\dwmx.lib user32.lib gdi32.lib dwmapi.lib d3d11.lib dxgi.lib || exit /b 1
 copy /Y "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\dbghelp.dll" out\ >nul
 copy /Y "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\symsrv.dll" out\ >nul
 echo Build OK
