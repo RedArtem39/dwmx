@@ -303,6 +303,27 @@ static int WobbleShot() {
     pump(300); measure(L"hold");
     RemovePropW(fg, L"dwmx.testdrag");
     SetWindowPos(fg, nullptr, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    if (GetEnvironmentVariableW(L"DWMX_WOBBLE_FRAMES", nullptr, 0)) {
+        // Every composed frame for 3 s: how much of the window rect shows the checker (content), the stripes
+        // backdrop (window missing), and the mean luma (opacity changes).
+        RECT fb; DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof fb);
+        DWORD tEnd = GetTickCount() + 3000, tRel = GetTickCount();
+        int prevC = -1;
+        while (GetTickCount() < tEnd) {
+            MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+            if (dup.Frame(0, 0, 0) < 0) continue;
+            int content = 0, bw = 0, total = 0; long sum = 0;
+            for (int y = fb.top + 40; y < fb.bottom - 10; y += 6) for (int x = fb.left + 10; x < fb.right - 10; x += 6) {
+                const BYTE* q = &dup.last[(y - dup.oy) * dup.lastPitch + (x - dup.ox) * 4];
+                bool red = q[2] > 150 && q[1] < 110 && q[0] < 110, blue = q[0] > 150 && q[2] < 110;
+                bool grey = abs(q[0] - q[1]) < 12 && abs(q[1] - q[2]) < 12;
+                content += red || blue; bw += grey; total++; sum += (q[0] + q[1] * 2 + q[2]) / 4;
+            }
+            int c = content * 1000 / total;
+            wprintf(L"  f %4lu ms content %4d/1000 grey %4d luma %3ld%s\n", GetTickCount() - tRel, c, bw * 1000 / total, sum / total, prevC >= 0 && abs(c - prevC) > 30 ? L"   <-- jump" : L"");
+            prevC = c;
+        }
+    } else
     for (int i = 0; i < 6; i++) { pump(250); measure(L"settle"); }
     DestroyWindow(fg); DestroyWindow(bg);
     return 0;
