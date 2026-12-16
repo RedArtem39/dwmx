@@ -5,6 +5,7 @@
 #include "shared.h"
 #include "material.h"
 #include "animation.h"
+#include "genie.h"
 #include "../third_party/minhook/include/MinHook.h"
 #include <d2d1.h>
 #include <psapi.h>
@@ -368,7 +369,16 @@ DWORD WINAPI Worker(void*) {
             g_config = std::move(c);
             g_pidExe.clear();
             g_debug = GetPrivateProfileIntW(L"engine", L"debug", 0, ini) != 0;
-            AnimSetConfig(AnimLoadConfig(ini));
+            AnimConfig anc = AnimLoadConfig(ini);
+            AnimSetConfig(anc);
+            GenieConfig gc;
+            wchar_t mv[32]; GetPrivateProfileStringW(L"animations", L"minimize", L"", mv, 32, ini);
+            gc.enabled = _wcsicmp(mv, L"genie") == 0;
+            gc.log = anc.log;
+            gc.duration = GetPrivateProfileIntW(L"animations", L"genie_duration", 520, ini);
+            gc.test = GetPrivateProfileIntW(L"animations", L"genie_test", 0, ini);
+            gc.grid = GetPrivateProfileIntW(L"animations", L"genie_grid", 20, ini);
+            GenieSetConfig(gc);
             ReleaseSRWLockExclusive(&g_stateLock);
             Log(L"config loaded: %zu app rules", g_config.apps.size());
             RefreshAll();
@@ -483,6 +493,31 @@ bool EngineStart(HMODULE self) {
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) { Log(L"MH_EnableHook failed"); MH_Uninitialize(); return false; }
     g_enabled = true;
     if (!AnimStart(GetModuleHandleW(L"udwm.dll"))) Log(L"animations unavailable");
+    {
+        HMODULE udwm = GetModuleHandleW(L"udwm.dll");
+        wchar_t ini[MAX_PATH]; swprintf(ini, MAX_PATH, L"%s\\symbols.ini", g_dataDir);
+        DWORD ts, size; ModuleStamp(udwm, &ts, &size);
+        wchar_t sect[64]; swprintf(sect, 64, L"udwm.dll-%08X-%08X", ts, size);
+        GenieSyms gs{
+            Sym(udwm, sect, ini, L"CTopLevelWindow3D::CreateTransformMatrix"),
+            Sym(udwm, sect, ini, L"CTopLevelWindow3D::EnsureSecondaryWindowRepresentation"),
+            Sym(udwm, sect, ini, L"CTopLevelWindow3D::GetAnimationIds"),
+            Sym(udwm, sect, ini, L"CVisual::SendSetOpacity"),
+            Sym(udwm, sect, ini, L"CTopLevelWindow3D::EnsureRenderData"),
+            Sym(udwm, sect, ini, L"CDrawBitmapInstruction::Create"),
+            Sym(udwm, sect, ini, L"CCachedVisualImageProxy::Update"),
+            Sym(udwm, sect, ini, L"CVisualProxy::SetClip"),
+            Sym(udwm, sect, ini, L"CCompositor::CreateMeshGeometry2dProxy"),
+            Sym(udwm, sect, ini, L"CMeshGeometry2dProxy::Update"),
+            Sym(udwm, sect, ini, L"CCompositor::CreateGeometry2dGroupProxy"),
+            Sym(udwm, sect, ini, L"CGeometry2dGroupProxy::Update"),
+            Sym(udwm, sect, ini, L"CDrawMesh2DInstruction::Create"),
+            Sym(udwm, sect, ini, L"CRenderDataVisual::ClearInstructions"),
+            Sym(udwm, sect, ini, L"CBaseObject::Release"),
+            S.DesktopManagerInstance };
+        if (MH_STATUS st = MH_OK; GenieStart(gs, [](void* t, void* d, void** o, const wchar_t* n) { return Hook(t, d, o, n) && MH_EnableHook(t) == MH_OK; })) Log(L"genie ready");
+        else { (void)st; Log(L"genie unavailable"); }
+    }
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_worker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     InterlockedExchange(&g_shared->enginePid, (LONG)GetCurrentProcessId());
@@ -496,6 +531,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI DwmxEngineStop(void*) {
     if (g_shared) InterlockedExchange(&g_shared->enginePid, 0);
     g_enabled = false;
     if (g_stopEvent) { SetEvent(g_stopEvent); WaitForSingleObject(g_worker, 5000); }
+    GenieStop();
     AnimStop();
     RefreshAll();                       // stock look back while hooks still pass through
     MH_DisableHook(MH_ALL_HOOKS);

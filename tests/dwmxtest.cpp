@@ -1,3 +1,4 @@
+#include <vector>
 // dwmxtest - exercises the API on a hidden-from-input test window.
 // The window sits off-screen, never activates and ignores the mouse, so it cannot interfere with the desktop.
 //   dwmxtest            set attributes, read them back, keep the window 3 s, reset
@@ -120,6 +121,20 @@ struct Dup {
     }
     // Bounding box of magenta pixels over the whole output (step 4 px); returns pixel count, -1 = no new frame.
     RECT box{};
+    int topW = 0, botW = 0;
+    const wchar_t* dumpPath = nullptr;   // set to write this frame as a half-size BMP
+    void Dump(const D3D11_MAPPED_SUBRESOURCE& m, const D3D11_TEXTURE2D_DESC& d) {
+        int w = d.Width / 2, h = d.Height / 2, stride = (w * 3 + 3) & ~3;
+        std::vector<BYTE> px(stride * h);
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+            const BYTE* s = (const BYTE*)m.pData + (d.Height - 1 - y * 2) * m.RowPitch + x * 2 * 4;
+            BYTE* o = &px[y * stride + x * 3]; o[0] = s[0]; o[1] = s[1]; o[2] = s[2];
+        }
+        BITMAPFILEHEADER fh{ 0x4D42, (DWORD)(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + px.size()), 0, 0, sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) };
+        BITMAPINFOHEADER ih{ sizeof(ih), w, h, 1, 24 };
+        FILE* f; if (_wfopen_s(&f, dumpPath, L"wb") == 0) { fwrite(&fh, sizeof fh, 1, f); fwrite(&ih, sizeof ih, 1, f); fwrite(px.data(), 1, px.size(), f); fclose(f); }
+        dumpPath = nullptr;
+    }   // magenta width on the first and last row of the box
     int Frame(int, int, int) {
         DXGI_OUTDUPL_FRAME_INFO fi; IDXGIResource* res;
         if (FAILED(dup->AcquireNextFrame(20, &fi, &res))) return -1;
@@ -130,16 +145,20 @@ struct Dup {
         if (SUCCEEDED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m))) {
             D3D11_TEXTURE2D_DESC d; staging->GetDesc(&d);
             box = { 1 << 30, 1 << 30, -1, -1 };
+            topW = botW = 0;
             for (UINT y = 0; y < d.Height; y += 4) {
                 auto row = (const BYTE*)m.pData + y * m.RowPitch;
+                int rowN = 0;
                 for (UINT x = 0; x < d.Width; x += 4) {
                     const BYTE* p = row + x * 4;
                     if (p[2] > 200 && p[1] < 60 && p[0] > 200) {
-                        n++;
+                        n++; rowN++;
                         box.left = min(box.left, (LONG)x); box.top = min(box.top, (LONG)y); box.right = max(box.right, (LONG)x); box.bottom = max(box.bottom, (LONG)y);
                     }
                 }
+                if (rowN) { if (!topW) topW = rowN * 4; botW = rowN * 4; }
             }
+            if (dumpPath) Dump(m, d);
             ctx->Unmap(staging, 0);
         }
         tex->Release(); res->Release(); dup->ReleaseFrame();
@@ -162,18 +181,21 @@ static int AnimShot() {
     auto watch = [&](const wchar_t* what, int cmd) {
         LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
         ShowWindow(h, cmd);
-        int frames = 0, partial = 0, last = -2;
+        int frames = 0, partial = 0, last = -2, dumped = 0;
+        wchar_t dumpDir[MAX_PATH]; bool dumping = GetEnvironmentVariableW(L"DWMX_DUMP", dumpDir, MAX_PATH) > 0;
+        wchar_t dumpFile[MAX_PATH];
         for (;;) {
             MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
             QueryPerformanceCounter(&b);
             double ms = (b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart;
             if (ms > 800) break;
+            if (dumping && ms >= dumped * 60.0 && dumped < 10) { swprintf(dumpFile, MAX_PATH, L"%s\\%s_%03d.bmp", dumpDir, what, (int)ms); dup.dumpPath = dumpFile; dumped++; }
             int n = dup.Frame(X - 200, X + W + 200, Y + H / 2);
             if (n < 0) continue;
             frames++;
             const int full = (W / 4) * (H / 4) * 8 / 10;   // client area is a bit smaller than the window
             if (n > 20 && n < full) partial++;
-            if (n != last) { wprintf(L"  %s %6.1f ms  px=%6d  box %d,%d - %d,%d\n", what, ms, n, dup.box.left, dup.box.top, dup.box.right, dup.box.bottom); last = n; }
+            if (n != last) { wprintf(L"  %s %6.1f ms  px=%6d  box %d,%d - %d,%d  topW=%d botW=%d\n", what, ms, n, dup.box.left, dup.box.top, dup.box.right, dup.box.bottom, dup.topW, dup.botW); last = n; }
         }
         wprintf(L"%s: %d frames, %d in between\n", what, frames, partial);
     };

@@ -125,6 +125,18 @@ HRESULT WINAPI Hk_GetTransform(HTHEME th, int sb, int target, DWORD idx, TA_TRAN
         t->dwDurationTime = 0;
     } else if (s && s->mode == 2 && (sb == SB_OPEN || sb == SB_CLOSE)) {
         CustomTransform(c, sb, *s, idx, t, cb);
+    } else if (s && s->mode == 3) {                // genie: DWM's storyboard only runs the clock, the mesh moves
+        t->dwStartTime = 0;
+        t->dwDurationTime = Scaled(c, s->duration);
+        bool toStart = sb == SB_MINIMIZE;          // minimize stays at its start values, restore at its end values
+        switch (t->eTransformType) {
+        case TATT_OPACITY: { auto o = (TA_TRANSFORM_OPACITY*)t; if (toStart) o->rOpacity = o->rInitialOpacity; else o->rInitialOpacity = o->rOpacity; break; }
+        case TATT_CLIP: { auto k = (TA_TRANSFORM_CLIP*)t;
+            if (toStart) { k->rLeft = k->rInitialLeft; k->rTop = k->rInitialTop; k->rRight = k->rInitialRight; k->rBottom = k->rInitialBottom; }
+            else { k->rInitialLeft = k->rLeft; k->rInitialTop = k->rTop; k->rInitialRight = k->rRight; k->rInitialBottom = k->rBottom; }
+            break; }
+        default: { auto d = (TA_TRANSFORM_2D*)t; if (toStart) { d->rX = d->rInitialX; d->rY = d->rInitialY; } else { d->rInitialX = d->rX; d->rInitialY = d->rY; } break; }
+        }
     } else if (s && s->mode == 2) {                // minimize/restore: our timing on DWM's path
         // The timing id must stay DWM's (this path indexes a table with it); its curve is swapped in Hk_GetTiming.
         t->dwStartTime = 0;
@@ -243,6 +255,8 @@ static void ReadSpec(const wchar_t* ini, const wchar_t* name, AnimSpec* s) {
     wchar_t key[64], buf[128];
     auto get = [&](const wchar_t* suffix) { swprintf(key, 64, L"%s%s", name, suffix); GetPrivateProfileStringW(L"animations", key, L"", buf, 128, ini); return buf[0] != 0; };
     if (get(L"")) s->mode = _wcsnicmp(buf, L"none", 4) == 0 ? 1 : _wcsnicmp(buf, L"custom", 6) == 0 ? 2 : 0;
+    // genie (minimize/restore): DWM's storyboard keeps running only as a clock of the genie's length.
+    if (get(L"") && _wcsnicmp(buf, L"genie", 5) == 0) { s->mode = 3; s->duration = GetPrivateProfileIntW(L"animations", L"genie_duration", 520, ini); }
     if (get(L"_scale")) s->scale = (float)_wtof(buf);
     if (get(L"_opacity")) s->opacity = (float)_wtof(buf);
     if (get(L"_duration")) s->duration = (DWORD)_wtoi(buf);
