@@ -30,9 +30,6 @@ struct GenieSyms {
     void* RegisterGlobalTime;
     void* UnregisterGlobalTime;
     void* TlwShowWindow;
-    void* CreateCachedVisualImageProxy;
-    void* VisualSetOpacity;
-    void* AddRef;
     void* CreateMeshGeometry2dProxy;
     void* MeshGeometry2dUpdate;
     void* CreateGeometry2dGroupProxy;

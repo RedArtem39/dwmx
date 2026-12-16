@@ -41,7 +41,6 @@ using GroupUpdate_t = HRESULT(__fastcall*)(void* group, void* child);
 using DrawMeshCreate_t = HRESULT(__fastcall*)(void* geometryGroup, void* image, void** out);
 using ClearInstructions_t = void(__fastcall*)(void* rdv);
 using Release_t = ULONG(__fastcall*)(void* obj);
-using VisualSetOpacity_t = void(__fastcall*)(void* visual, double opacity);
 
 GenieSyms S;
 CreateTransformMatrix_t o_CreateTransformMatrix;
@@ -79,16 +78,6 @@ struct Wobble {
     LARGE_INTEGER handoff0{};
     float meshOpacity = 1;
     LARGE_INTEGER settle0{};
-    // Split rendering: the real window stays on screen (its own shadow, border and live backdrop) with its client
-    // content hidden, and only the content wobbles on the mesh, from a CVI of the content visual alone.
-    void* host = nullptr;          // CVisual tlw+0x228 (client area container), AddRef'd
-    void* content = nullptr;       // CVisual tlw+0x220, AddRef'd
-    void* contentCvi = nullptr;    // CCachedVisualImageProxy of content
-    RectF crect{};                 // content rect in window coordinates
-    double hostOpacity = 1;
-    bool hostHidden = false;
-    bool haveOrigin = false;
-    float ox = 0, oy = 0;          // window top-left relative to DWM's matrix origin
 };
 
 struct Warp {
@@ -272,78 +261,18 @@ void BuildWobbleGrid(int n, const Warp& w, float fade) {
     int vn = n + 1;
     g_pos.resize(vn * vn); g_uv.resize(vn * vn);
     BuildIndices(n);
-    const Wobble& b = w.wob;
-    bool split = b.contentCvi != nullptr;
-    RectF R = split ? b.crect : w.cvi;   // mesh rect in window coordinates
-    float ww = b.w0 > 0 ? (float)b.w0 : 1, wh = b.h0 > 0 ? (float)b.h0 : 1;
     for (int j = 0; j < vn; j++) for (int i = 0; i < vn; i++) {
         float u = (float)i / n, v = (float)j / n;
-        float tx = Lerp(R.l, R.r, u), ty = Lerp(R.t, R.b, v);
-        // The spring field spans the window rect (the anchor was picked in it).
-        float fu = split ? tx / ww : u, fv = split ? ty / wh : v;
-        // Positions are relative to the window CVI's top-left (DWM's matrix origin), texture coords to the image's.
-        float px = split ? tx + (b.haveOrigin ? b.ox : -w.cvi.l) : tx, py = split ? ty + (b.haveOrigin ? b.oy : -w.cvi.t) : ty;
-        g_uv[j * vn + i] = split ? P2{ tx - R.l, ty - R.t } : P2{ tx, ty };
-        g_pos[j * vn + i] = { px + SampleField(b.dx, fu, fv) * fade, py + SampleField(b.dy, fu, fv) * fade, 0 };
+        float tx = Lerp(w.cvi.l, w.cvi.r, u), ty = Lerp(w.cvi.t, w.cvi.b, v);
+        g_uv[j * vn + i] = { tx, ty };
+        g_pos[j * vn + i] = { tx + SampleField(w.wob.dx, u, v) * fade, ty + SampleField(w.wob.dy, u, v) * fade, 0 };
     }
 }
 
 
 void* g_wobblePending;   // t3d we are starting a move animation for
 
-void* TlwOf(void* t3d) {
-    char* wd = *(char**)((char*)t3d + 0x120);
-    return wd ? *(void**)(wd + 0x1b8) : nullptr;
-}
-
-void LogTree(void* t3d) {
-    char* tlw = (char*)TlwOf(t3d);
-    if (!tlw) return;
-    const int offs[] = { 0xd8, 0xe0, 0xe8, 0xf0, 0xf8, 0x108, 0x118, 0x228, 0x220 };
-    for (int o : offs) {
-        int* v = *(int**)(tlw + o);
-        if (!v) { Log(L"  tlw+%x null", o); continue; }
-        Log(L"  tlw+%x %p off=%d,%d size=%d,%d inset=%d,%d,%d,%d op=%.2f", o, v, v[0x10], v[0x11], v[0x12], v[0x13], v[0x14], v[0x15], v[0x16], v[0x17], *(double*)((char*)v + 0x78));
-    }
-}
-
-void HideHost(Wobble& b, bool hide) {
-    if (!b.host || b.hostHidden == hide) return;
-    if (hide) b.hostOpacity = *(double*)((char*)b.host + 0x78);
-    ((VisualSetOpacity_t)S.VisualSetOpacity)(b.host, hide ? 0.0 : b.hostOpacity);
-    b.hostHidden = hide;
-}
-
-// Content-only CVI for a wobbling window; false = window layout not understood, wobble the whole CVI instead.
-bool SetupSplit(void* t3d, Warp& w) {
-    Wobble& b = w.wob;
-    char* tlw = (char*)TlwOf(t3d);
-    if (!tlw) return false;
-    char* host = *(char**)(tlw + 0x228);
-    char* content = *(char**)(tlw + 0x220);
-    if (!host || !content) return false;
-    int* off = (int*)(host + 0x40);
-    int* size = (int*)(content + 0x48);
-    if (size[0] <= 0 || size[1] <= 0 || size[0] > 16384 || size[1] > 16384) return false;
-    void* cvi = nullptr;
-    if (FAILED(((CreateProxy_t)S.CreateCachedVisualImageProxy)(Compositor(), &cvi)) || !cvi) return false;
-    RectF r{ 0, 0, (float)size[0], (float)size[1] };
-    UINT64 zero = 0;
-    HRESULT hr = o_CviUpdate(cvi, &r, &zero, nullptr, nullptr, *(void**)(content + 0x10), 0);
-    if (FAILED(hr)) { Rel(cvi); Log(L"wobble content cvi hr=%08X", hr); return false; }
-    ((Release_t)S.AddRef)(host); ((Release_t)S.AddRef)(content);
-    b.host = host; b.content = content; b.contentCvi = cvi;
-    b.crect = { (float)off[0], (float)off[1], (float)(off[0] + size[0]), (float)(off[1] + size[1]) };
-    HideHost(b, true);
-    if (Cfg().log) Log(L"wobble split %p content=%.0f,%.0f,%.0f,%.0f", t3d, b.crect.l, b.crect.t, b.crect.r, b.crect.b);
-    return true;
-}
-
 void EndWarp(void* t3d, Warp& w) {
-    if (w.kind == KIND_WOBBLE) {
-        HideHost(w.wob, false);
-        Rel(w.wob.contentCvi); Rel(w.wob.content); Rel(w.wob.host);
-    }
     if (w.kind == KIND_WOBBLE && w.wob.registered) { ((GlobalTime_t)S.UnregisterGlobalTime)(t3d); w.wob.registered = false; }
     // We may have sent our own opacity to this visual (genie fade, wobble hand-off); DWM only re-sends when its
     // stored value changes, so put DWM's value back or the next animation of this window would be invisible.
@@ -409,7 +338,6 @@ HRESULT __fastcall Hk_GetAnimationIds(void* unused, int type, int* sb, int* tgt)
         g_warps[t3d] = w;
         if (!(c.test & 128)) ((ClearInstructions_t)S.ClearInstructions)(t3d);   // rebuild: our DrawMesh2D replaces the DrawBitmap
         if (c.log) Log(L"%s start %p type=%d", wobble ? L"wobble" : L"genie", t3d, type);
-        if (c.log && wobble) LogTree(t3d);
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log(L"genie start faulted; disabled"); g_on = false; }
     return hr;
 }
@@ -438,14 +366,8 @@ HRESULT __fastcall Hk_DrawBitmapCreate(void* image, void** out) {
         w.cvi = r->second;
         GenieConfig c = Cfg();
         HRESULT hr = EnsureMesh(w);
-        void* src = image;
-        if (SUCCEEDED(hr) && w.kind == KIND_WOBBLE) {
-            if (!w.wob.contentCvi) SetupSplit(t3d, w);
-            if (w.wob.contentCvi) src = w.wob.contentCvi;
-            BuildWobbleGrid(c.grid, w, 0);
-            hr = ((MeshUpdate_t)S.MeshGeometry2dUpdate)(w.mesh, nullptr, g_pos.data(), g_uv.data(), (UINT)g_pos.size(), g_idx.data(), (UINT)g_idx.size());
-        } else if (SUCCEEDED(hr)) { RECT none{}; hr = PushMesh(w, none, 0, c); }
-        if (SUCCEEDED(hr)) hr = (c.test & 15) == 3 ? o_DrawBitmapCreate(image, out) : ((DrawMeshCreate_t)S.DrawMesh2DCreate)(w.group, src, out);
+        if (SUCCEEDED(hr)) { RECT none{}; hr = PushMesh(w, none, 0, c); }
+        if (SUCCEEDED(hr)) hr = (c.test & 15) == 3 ? o_DrawBitmapCreate(image, out) : ((DrawMeshCreate_t)S.DrawMesh2DCreate)(w.group, image, out);
         if (c.log) Log(L"genie mesh %p cvi=%.0f,%.0f,%.0f,%.0f hr=%08X", t3d, w.cvi.l, w.cvi.t, w.cvi.r, w.cvi.b, hr);
         if (SUCCEEDED(hr)) { w.drawn = true; return hr; }
         EndWarp(t3d, w); g_warps.erase(it);
@@ -473,9 +395,6 @@ void __fastcall Hk_CreateTransformMatrix(void* t3d, M4* out, Vec3* pivot, Vec3* 
                 dL = L - b.lastL; dT = T - b.lastT;
             }
             b.haveLT = true; b.lastL = L; b.lastT = T; b.last = now;
-            if (char* wd = *(char**)((char*)t3d + 0x120)) {   // DWM's window rect, the one the matrix was built from
-                b.ox = *(int*)(wd + 0x30) - L; b.oy = *(int*)(wd + 0x34) - T; b.haveOrigin = true;
-            }
             if (!b.ending) {
                 RECT r{}; GetWindowRect(w.hwnd, &r);
                 bool resized = (r.right - r.left) != b.w0 || (r.bottom - r.top) != b.h0;
@@ -507,7 +426,6 @@ void __fastcall Hk_CreateTransformMatrix(void* t3d, M4* out, Vec3* pivot, Vec3* 
                 if (still && !b.handoff) {
                     memset(b.dx, 0, sizeof b.dx); memset(b.dy, 0, sizeof b.dy);
                     b.handoff = true; QueryPerformanceCounter(&b.handoff0);
-                    HideHost(b, false);   // the real content is back, exactly under the now flat mesh
                 }
                 if (b.handoff) {
                     fade = 0;
@@ -517,12 +435,6 @@ void __fastcall Hk_CreateTransformMatrix(void* t3d, M4* out, Vec3* pivot, Vec3* 
                 }
             }
             BuildWobbleGrid(c.grid, w, fade);
-            if (c.log) {
-                RECT wr{}; GetWindowRect(w.hwnd, &wr);
-                float md = 0; for (int k = 0; k < WV * WV; k++) md = max(md, max(fabsf(b.dx[k]), fabsf(b.dy[k])));
-                int* wdr = (int*)(*(char**)((char*)t3d + 0x120) + 0x30);
-                Log(L"wobble f LT=%.0f,%.0f win=%d,%d wd=%d,%d,%d,%d maxd=%.1f anchor=%d end=%d", L, T, wr.left, wr.top, wdr[0], wdr[1], wdr[2], wdr[3], md, b.anchor, b.ending);
-            }
             HRESULT hr = ((MeshUpdate_t)S.MeshGeometry2dUpdate)(w.mesh, nullptr, g_pos.data(), g_uv.data(), (UINT)g_pos.size(), g_idx.data(), (UINT)g_idx.size());
             if (FAILED(hr)) Log(L"wobble mesh update hr=%08X", hr);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -583,7 +495,6 @@ HRESULT __fastcall Hk_OffsetUpdated(void* t3d, bool flag) {
             if (b.ending && InMoveDrag(w.hwnd)) {
                 // Grabbed again while it was still settling: back to dragging, keeping the jelly's current state.
                 b.ending = b.handoff = b.finished = b.endRequested = false;
-                HideHost(b, true);
                 RECT r{}; GetWindowRect(w.hwnd, &r);
                 b.w0 = r.right - r.left; b.h0 = r.bottom - r.top;
                 POINT cur{}; GetCursorPos(&cur);
@@ -632,13 +543,12 @@ HRESULT __fastcall Hk_ValidateVisual(void* t3d) {
             it->second.wob.meshOpacity = 1;   // regrabbed during the hand-off: the mesh is the window again
             o_SendSetOpacity(t3d, 1);
         }
-        if (it != g_warps.end() && it->second.kind == KIND_WOBBLE && !it->second.wob.finished
-            && (it->second.wob.handoff || it->second.wob.contentCvi)) {
-            // DWM hides the real window for the animation. Split: it stays shown (shadow, border, live backdrop)
-            // under the wobbling content. Hand-off: it is whole again and the mesh fades out over it.
-            void* tlw = TlwOf(t3d);
+        if (it != g_warps.end() && it->second.kind == KIND_WOBBLE && it->second.wob.handoff && !it->second.wob.finished) {
+            // DWM hid the real window for the animation; show it again under the mesh and fade the mesh out.
+            char* wd = *(char**)((char*)t3d + 0x120);
+            void* tlw = wd ? *(void**)(wd + 0x1b8) : nullptr;
             if (tlw) ((TlwShowWindow_t)S.TlwShowWindow)(tlw, true);
-            if (it->second.wob.handoff) o_SendSetOpacity(t3d, it->second.wob.meshOpacity);
+            o_SendSetOpacity(t3d, it->second.wob.meshOpacity);
         }
         if (it != g_warps.end() && it->second.kind == KIND_WOBBLE && *(void**)((char*)t3d + 0x140) == nullptr) {
             if (Cfg().log) Log(L"wobble done %p", t3d);
