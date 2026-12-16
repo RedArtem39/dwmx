@@ -296,6 +296,21 @@ static int WobbleShot() {
     for (int i = 1; i <= 60; i++) {
         int sp = GetEnvironmentVariableW(L"DWMX_WOBBLE_FAST", nullptr, 0) ? 14 : 3;
         int dx = i <= 30 ? i * sp : (60 - i) * sp;
+        if (GetEnvironmentVariableW(L"DWMX_WOBBLE_RESIZE", nullptr, 0)) {   // drag the left edge: offset and size change
+            int g = i <= 30 ? i * 3 : (60 - i) * 3;
+            SetWindowPos(fg, nullptr, r.left - g, r.top, r.right - r.left + g, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            RedrawWindow(fg, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+            if (dup.Frame(0, 0, 0) >= 0) {
+                RECT fb; DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof fb);
+                int content = 0, total = 0;
+                for (int y = fb.top + 40; y < fb.bottom - 10; y += 8) for (int x = fb.left + 10; x < fb.right - 10; x += 8) {
+                    const BYTE* q = &dup.last[(y - dup.oy) * dup.lastPitch + (x - dup.ox) * 4];
+                    content += (q[2] > 150 && q[1] < 110 && q[0] < 110) || (q[0] > 150 && q[2] < 110); total++;
+                }
+                if (content * 1000 / total < 900) wprintf(L"  resize step %d: content only %d/1000\n", i, content * 1000 / total);
+            }
+            continue;
+        }
         SetWindowPos(fg, nullptr, r.left + dx, r.top + (i < 30 ? i : 60 - i), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         pump(16);
         if (i % 15 == 0) measure(L"drag");
@@ -320,7 +335,12 @@ static int WobbleShot() {
                 content += red || blue; bw += grey; total++; sum += (q[0] + q[1] * 2 + q[2]) / 4;
             }
             int c = content * 1000 / total;
-            wprintf(L"  f %4lu ms content %4d/1000 grey %4d luma %3ld%s\n", GetTickCount() - tRel, c, bw * 1000 / total, sum / total, prevC >= 0 && abs(c - prevC) > 30 ? L"   <-- jump" : L"");
+            // Top and left edge of the content (first checker pixel down the middle column / along the middle row).
+            int cx = (fb.left + fb.right) / 2, cy = (fb.top + fb.bottom) / 2, topY = -1, leftX = -1;
+            auto isC = [&](int x, int y) { const BYTE* q = &dup.last[(y - dup.oy) * dup.lastPitch + (x - dup.ox) * 4]; return (q[2] > 150 && q[1] < 110 && q[0] < 110) || (q[0] > 150 && q[2] < 110); };
+            for (int y = fb.top - 20; y < cy && topY < 0; y++) if (isC(cx, y)) topY = y - fb.top;
+            for (int x = fb.left - 20; x < cx && leftX < 0; x++) if (isC(x, cy)) leftX = x - fb.left;
+            wprintf(L"  f %4lu ms content %4d/1000 grey %4d luma %3ld top %d left %d%s\n", GetTickCount() - tRel, c, bw * 1000 / total, sum / total, topY, leftX, prevC >= 0 && abs(c - prevC) > 30 ? L"   <-- jump" : L"");
             prevC = c;
         }
     } else

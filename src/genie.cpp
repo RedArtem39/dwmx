@@ -75,6 +75,8 @@ struct Wobble {
     bool endRequested = false, ending = false, finished = false;
     bool registered = false;       // on DWM's global frame timer
     LARGE_INTEGER settle0{};
+    bool haveOrigin = false, loggedOrigin = false;
+    float ox = 0, oy = 0;          // CVI texel (0,0) relative to DWM's matrix origin, from DWM's own window rect
 };
 
 struct Warp {
@@ -244,13 +246,17 @@ void BuildWobbleGrid(int n, const Warp& w, float fade) {
     for (int j = 0; j < vn; j++) for (int i = 0; i < vn; i++) {
         float u = (float)i / n, v = (float)j / n;
         float tx = Lerp(w.cvi.l, w.cvi.r, u), ty = Lerp(w.cvi.t, w.cvi.b, v);
+        // Texel (tx, ty) must land exactly where the real window shows it, or the window jumps when DWM swaps it
+        // back in: window point p = texel + cvi origin; screen = matrix origin + pos; window = matrix origin + o.
+        float px = tx, py = ty;
         g_uv[j * vn + i] = { tx, ty };
-        g_pos[j * vn + i] = { tx + SampleField(w.wob.dx, u, v) * fade, ty + SampleField(w.wob.dy, u, v) * fade, 0 };
+        g_pos[j * vn + i] = { px + SampleField(w.wob.dx, u, v) * fade, py + SampleField(w.wob.dy, u, v) * fade, 0 };
     }
 }
 
 
 void* g_wobblePending;   // t3d we are starting a move animation for
+std::unordered_map<void*, RECT> g_lastRect;   // t3d -> DWM's window rect at its last offset change
 
 void EndWarp(void* t3d, Warp& w) {
     if (w.kind == KIND_WOBBLE && w.wob.registered) { ((GlobalTime_t)S.UnregisterGlobalTime)(t3d); w.wob.registered = false; }
@@ -375,10 +381,18 @@ void __fastcall Hk_CreateTransformMatrix(void* t3d, M4* out, Vec3* pivot, Vec3* 
                 dL = L - b.lastL; dT = T - b.lastT;
             }
             b.haveLT = true; b.lastL = L; b.lastT = T; b.last = now;
+            if (char* wd = *(char**)((char*)t3d + 0x120)) {   // DWM's window rect, the one this matrix was built from
+                b.ox = *(int*)(wd + 0x30) - L; b.oy = *(int*)(wd + 0x34) - T; b.haveOrigin = true;
+                if (c.log && !b.loggedOrigin) { b.loggedOrigin = true; { float* vo = (float*)((char*)t3d + 0x40); Log(L"wobble origin L,T=%.2f,%.2f wd=%d,%d,%d,%d cvi=%.2f,%.2f,%.2f,%.2f vis=%.2f,%.2f,%.2f,%.2f,%.2f,%.2f", L, T, *(int*)(wd + 0x30), *(int*)(wd + 0x34), *(int*)(wd + 0x38), *(int*)(wd + 0x3c), w.cvi.l, w.cvi.t, w.cvi.r, w.cvi.b, vo[0], vo[1], vo[2], vo[3], vo[4], vo[5]); } }
+            }
             if (!b.ending) {
                 RECT r{}; GetWindowRect(w.hwnd, &r);
                 bool resized = (r.right - r.left) != b.w0 || (r.bottom - r.top) != b.h0;
-                if (resized) { memset(b.dx, 0, sizeof b.dx); memset(b.dy, 0, sizeof b.dy); memset(b.vx, 0, sizeof b.vx); memset(b.vy, 0, sizeof b.vy); dL = dT = 0; }
+                if (resized) {
+                    // A resize is not a drag: hand the window straight back to DWM, flat.
+                    memset(b.dx, 0, sizeof b.dx); memset(b.dy, 0, sizeof b.dy); memset(b.vx, 0, sizeof b.vx); memset(b.vy, 0, sizeof b.vy); dL = dT = 0;
+                    b.finished = true;
+                }
                 if (resized || !InMoveDrag(w.hwnd)) {
                     // Let go: the anchor is released and the jelly settles.
                     b.ending = true; b.anchor = -1;
@@ -469,7 +483,9 @@ HRESULT __fastcall Hk_OffsetUpdated(void* t3d, bool flag) {
             if (wd) memcpy((char*)t3d + 0x110, wd + 0x30, 16);
             Warp& w = it->second;
             Wobble& b = w.wob;
-            if (b.ending && InMoveDrag(w.hwnd)) {
+            int* wr = wd ? (int*)(wd + 0x30) : nullptr;
+            bool sameSize = wr && wr[2] - wr[0] == b.w0 && wr[3] - wr[1] == b.h0;
+            if (b.ending && !b.finished && sameSize && InMoveDrag(w.hwnd)) {
                 // Grabbed again while it was still settling: back to dragging, keeping the jelly's current state.
                 b.ending = b.finished = b.endRequested = false;
                 RECT r{}; GetWindowRect(w.hwnd, &r);
@@ -484,6 +500,19 @@ HRESULT __fastcall Hk_OffsetUpdated(void* t3d, bool flag) {
         }
         GenieConfig c = Cfg();
         if (!c.wobbly || it != g_warps.end()) return hr;
+        // Move-size loops are both drags and resizes; only a move keeps the size. Remember each window's size so the
+        // first offset change of a resize (left/top edge) is recognized and left alone.
+        char* wd = *(char**)((char*)t3d + 0x120);
+        if (!wd) return hr;
+        int* wr = (int*)(wd + 0x30);
+        RECT now{ wr[0], wr[1], wr[2], wr[3] };
+        auto ls = g_lastRect.find(t3d);
+        bool known = ls != g_lastRect.end();
+        RECT prev = known ? ls->second : now;
+        g_lastRect[t3d] = now;
+        bool moved = now.left != prev.left || now.top != prev.top;
+        bool sameSize = now.right - now.left == prev.right - prev.left && now.bottom - now.top == prev.bottom - prev.top;
+        if (!known || !moved || !sameSize) return hr;
         if (*(int*)((char*)t3d + 0x154) != 0 || *((char*)t3d + 0xf8) != 0) return hr;   // DWM is animating it
         HWND h = HwndOf(t3d);
         if (!InMoveDrag(h)) return hr;
