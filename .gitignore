@@ -1,0 +1,8 @@
+build/
+out/
+tools/*.exe
+tools/*.obj
+tools/*.syms
+tools/*.err
+tools/dbghelp.dll
+tools/symsrv.dll

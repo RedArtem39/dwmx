@@ -1,0 +1,241 @@
+// dwmxctl - installs dwmx.dll and loads/unloads it in dwm.exe. Needs an elevated prompt.
+//   dwmxctl install   copy dwmx.dll + default dwmx.ini to %ProgramData%\dwmx, resolve symbols
+//   dwmxctl symbols   (re)resolve uDWM symbols for the current Windows build
+//   dwmxctl start     load the engine into dwm.exe
+//   dwmxctl stop      unload it (stock DWM look comes back)
+//   dwmxctl status
+#include <windows.h>
+#include <tlhelp32.h>
+#include <dbghelp.h>
+#include <aclapi.h>
+#include <sddl.h>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+static std::wstring DataDir() {
+    wchar_t p[MAX_PATH];
+    GetEnvironmentVariableW(L"ProgramData", p, MAX_PATH);
+    return std::wstring(p) + L"\\dwmx";
+}
+
+static std::wstring SelfDir() {
+    wchar_t p[MAX_PATH];
+    GetModuleFileNameW(nullptr, p, MAX_PATH);
+    *wcsrchr(p, L'\\') = 0;
+    return p;
+}
+
+static bool EnableDebugPrivilege() {
+    HANDLE tok;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return false;
+    TOKEN_PRIVILEGES tp{ 1 };
+    LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &tp.Privileges[0].Luid);
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
+    bool ok = GetLastError() == ERROR_SUCCESS;
+    CloseHandle(tok);
+    return ok;
+}
+
+static DWORD DwmPid() {
+    DWORD sess = 0, pid = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &sess);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W pe{ sizeof pe };
+    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+        DWORD s = 0;
+        if (_wcsicmp(pe.szExeFile, L"dwm.exe") == 0 && ProcessIdToSessionId(pe.th32ProcessID, &s) && s == sess) pid = pe.th32ProcessID;
+    }
+    CloseHandle(snap);
+    return pid;
+}
+
+static HMODULE RemoteModule(DWORD pid, const wchar_t* name) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+    if (snap == INVALID_HANDLE_VALUE) return nullptr;
+    MODULEENTRY32W me{ sizeof me };
+    HMODULE r = nullptr;
+    for (BOOL ok = Module32FirstW(snap, &me); ok; ok = Module32NextW(snap, &me))
+        if (_wcsicmp(me.szModule, name) == 0) r = me.hModule;
+    CloseHandle(snap);
+    return r;
+}
+
+static DWORD RunRemote(HANDLE proc, void* fn, void* arg, DWORD timeout = 15000) {
+    HANDLE t = CreateRemoteThread(proc, nullptr, 0, (LPTHREAD_START_ROUTINE)fn, arg, 0, nullptr);
+    if (!t) { wprintf(L"CreateRemoteThread: %lu\n", GetLastError()); return (DWORD)-1; }
+    DWORD code = (DWORD)-1;
+    if (WaitForSingleObject(t, timeout) == WAIT_OBJECT_0) GetExitCodeThread(t, &code);
+    else wprintf(L"remote thread timed out\n");
+    CloseHandle(t);
+    return code;
+}
+
+// ---- symbols ----
+struct Want { const wchar_t* name; DWORD64 rva = 0; int count = 0; };
+static std::vector<Want>* g_want;
+static DWORD64 g_base;
+
+static BOOL CALLBACK SymCb(PSYMBOL_INFOW s, ULONG, PVOID) {
+    for (Want& w : *g_want)
+        if (wcscmp(s->Name, w.name) == 0) { if (!w.count++) w.rva = s->Address - g_base; }
+    return TRUE;
+}
+
+static int Symbols() {
+    std::wstring dir = DataDir();
+    std::wstring self = SelfDir();
+    // Prefer the dbghelp/symsrv next to us (Windows Kits copies); system dbghelp lacks symsrv.
+    SetDllDirectoryW(self.c_str());
+    wchar_t sysdir[MAX_PATH]; GetSystemDirectoryW(sysdir, MAX_PATH);
+    std::wstring udwm = std::wstring(sysdir) + L"\\uDWM.dll";
+    std::wstring sp = L"srv*" + dir + L"\\symcache*https://msdl.microsoft.com/download/symbols";
+    HANDLE h = GetCurrentProcess();
+    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_FAVOR_COMPRESSED);
+    if (!SymInitializeW(h, sp.c_str(), FALSE)) { wprintf(L"SymInitialize: %lu\n", GetLastError()); return 1; }
+    g_base = SymLoadModuleExW(h, nullptr, udwm.c_str(), nullptr, 0x10000000, 0, nullptr, 0);
+    if (!g_base) { wprintf(L"SymLoadModule: %lu\n", GetLastError()); return 1; }
+    IMAGEHLP_MODULEW64 mi{ sizeof mi };
+    SymGetModuleInfoW64(h, g_base, &mi);
+    std::vector<Want> want = {
+        { L"CTopLevelWindow::GetRadiusFromCornerStyle" }, { L"CTopLevelWindow::GetRoundedBorderColor" },
+        { L"CTopLevelWindow::TreatAsActiveWindow" }, { L"CWindowBorder::GetShadowParameters" },
+        { L"CTopLevelWindow::UpdateWindowVisuals" }, { L"CTopLevelWindow::GetWindowData" },
+        { L"CWindowList::FindWindowDataByHwnd" }, { L"CWindowData::OnColorizationUpdated" },
+        { L"CDesktopManager::s_pDesktopManagerInstance" }, { L"CDesktopManager::s_csDwmInstance" },
+    };
+    g_want = &want;
+    SymEnumSymbolsW(h, g_base, L"*", SymCb, nullptr);
+    SymCleanup(h);
+
+    // Section name must match what the engine computes from the loaded module.
+    HMODULE m = LoadLibraryExW(udwm.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    auto nt = (IMAGE_NT_HEADERS*)((char*)m + ((IMAGE_DOS_HEADER*)m)->e_lfanew);
+    wchar_t sect[64];
+    swprintf(sect, 64, L"udwm.dll-%08X-%08X", nt->FileHeader.TimeDateStamp, nt->OptionalHeader.SizeOfImage);
+    FreeLibrary(m);
+    std::wstring ini = dir + L"\\symbols.ini";
+    WritePrivateProfileStringW(sect, nullptr, nullptr, ini.c_str());
+    int missing = 0;
+    for (Want& w : want) {
+        if (!w.count) { wprintf(L"  MISSING %s\n", w.name); missing++; continue; }
+        wchar_t v[32]; swprintf(v, 32, L"%llx", w.rva);
+        WritePrivateProfileStringW(sect, w.name, v, ini.c_str());
+        wprintf(L"  %-48s %s%s\n", w.name, v, w.count > 1 ? L"  (overloaded, first taken)" : L"");
+    }
+    wprintf(L"[%s] -> %s\n", sect, ini.c_str());
+    return missing ? 1 : 0;
+}
+
+// ---- install ----
+static bool GrantDwm(const std::wstring& path) {
+    // Window Manager group (DWM-n virtual accounts): read+execute, plus write for engine.log.
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    PACL oldAcl = nullptr, newAcl = nullptr;
+    if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &oldAcl, nullptr, &sd) != ERROR_SUCCESS) return false;
+    PSID sid = nullptr;
+    ConvertStringSidToSidW(L"S-1-5-90-0", &sid);
+    EXPLICIT_ACCESSW ea{};
+    ea.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | FILE_GENERIC_WRITE;
+    ea.grfAccessMode = GRANT_ACCESS;
+    ea.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea.Trustee.ptstrName = (LPWSTR)sid;
+    bool ok = SetEntriesInAclW(1, &ea, oldAcl, &newAcl) == ERROR_SUCCESS &&
+              SetNamedSecurityInfoW((LPWSTR)path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, newAcl, nullptr) == ERROR_SUCCESS;
+    LocalFree(newAcl); LocalFree(sid); LocalFree(sd);
+    return ok;
+}
+
+static const char kDefaultIni[] =
+    "; dwmx settings. Saved changes apply live.\r\n"
+    "; Keys: corner_radius (DIPs, 0 = square), border_color / border_color_inactive (#RRGGBB, #RRGGBBAA, none),\r\n"
+    ";       shadow_size, shadow_offset, shadow_opacity, shadow_opacity_inactive (multipliers, 1 = stock), excluded = 1\r\n"
+    "; Per program: a section like [app:notepad.exe] with the same keys.\r\n"
+    "\r\n[global]\r\n"
+    "; corner_radius = 12\r\n"
+    "; border_color = #5B8CFF\r\n"
+    "; border_color_inactive = #FFFFFF20\r\n"
+    "; shadow_size = 1.0\r\n"
+    "; shadow_opacity = 1.0\r\n";
+
+static int Install() {
+    std::wstring dir = DataDir();
+    CreateDirectoryW(dir.c_str(), nullptr);
+    if (!GrantDwm(dir)) wprintf(L"warning: could not grant the Window Manager group access to %s\n", dir.c_str());
+    std::wstring src = SelfDir() + L"\\dwmx.dll", dst = dir + L"\\dwmx.dll";
+    if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+        // In use by dwm.exe: move the old one aside, it is deleted on next reboot.
+        std::wstring old = dst + L".old" + std::to_wstring(GetTickCount64());
+        if (!MoveFileExW(dst.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING) || !CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+            wprintf(L"copy %s -> %s failed: %lu\n", src.c_str(), dst.c_str(), GetLastError()); return 1;
+        }
+        MoveFileExW(old.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+    std::wstring ini = dir + L"\\dwmx.ini";
+    if (GetFileAttributesW(ini.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        HANDLE f = CreateFileW(ini.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+        DWORD w; WriteFile(f, kDefaultIni, sizeof kDefaultIni - 1, &w, nullptr); CloseHandle(f);
+    }
+    wprintf(L"installed to %s\n", dir.c_str());
+    return Symbols();
+}
+
+// ---- start / stop ----
+static int Start() {
+    EnableDebugPrivilege();
+    DWORD pid = DwmPid();
+    if (!pid) { wprintf(L"dwm.exe not found\n"); return 1; }
+    if (RemoteModule(pid, L"dwmx.dll")) { wprintf(L"already loaded in dwm.exe (pid %lu)\n", pid); return 0; }
+    HANDLE p = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+    if (!p) { wprintf(L"OpenProcess(dwm %lu): %lu - run elevated\n", pid, GetLastError()); return 1; }
+    std::wstring dll = DataDir() + L"\\dwmx.dll";
+    SIZE_T bytes = (dll.size() + 1) * sizeof(wchar_t);
+    void* mem = VirtualAllocEx(p, nullptr, bytes, MEM_COMMIT, PAGE_READWRITE);
+    WriteProcessMemory(p, mem, dll.c_str(), bytes, nullptr);
+    void* ll = (void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
+    DWORD r = RunRemote(p, ll, mem);
+    VirtualFreeEx(p, mem, 0, MEM_RELEASE);
+    CloseHandle(p);
+    if (!r) { wprintf(L"LoadLibrary in dwm.exe failed\n"); return 1; }
+    wprintf(L"loaded into dwm.exe (pid %lu). Log: %s\\engine.log\n", pid, DataDir().c_str());
+    return 0;
+}
+
+static int Stop() {
+    EnableDebugPrivilege();
+    DWORD pid = DwmPid();
+    HMODULE remote = pid ? RemoteModule(pid, L"dwmx.dll") : nullptr;
+    if (!remote) { wprintf(L"not loaded\n"); return 0; }
+    HANDLE p = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+    if (!p) { wprintf(L"OpenProcess: %lu\n", GetLastError()); return 1; }
+    HMODULE local = LoadLibraryExW((DataDir() + L"\\dwmx.dll").c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    auto stop = (char*)GetProcAddress(local, "DwmxEngineStop");
+    if (!stop) { wprintf(L"DwmxEngineStop export not found\n"); return 1; }
+    void* remoteStop = (char*)remote + (stop - (char*)local);
+    FreeLibrary(local);
+    RunRemote(p, remoteStop, nullptr);
+    RunRemote(p, (void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "FreeLibrary"), remote);
+    CloseHandle(p);
+    wprintf(RemoteModule(pid, L"dwmx.dll") ? L"engine stopped, dll still mapped\n" : L"unloaded\n");
+    return 0;
+}
+
+static int Status() {
+    EnableDebugPrivilege();
+    DWORD pid = DwmPid();
+    wprintf(L"dwm.exe pid %lu, dwmx %s\n", pid, pid && RemoteModule(pid, L"dwmx.dll") ? L"loaded" : L"not loaded");
+    return 0;
+}
+
+int wmain(int argc, wchar_t** argv) {
+    std::wstring cmd = argc > 1 ? argv[1] : L"";
+    if (cmd == L"install") return Install();
+    if (cmd == L"symbols") return Symbols();
+    if (cmd == L"start") return Start();
+    if (cmd == L"stop") return Stop();
+    if (cmd == L"status") return Status();
+    wprintf(L"usage: dwmxctl install | symbols | start | stop | status\n");
+    return 2;
+}

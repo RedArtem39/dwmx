@@ -1,0 +1,404 @@
+// Engine side of dwmx.dll: runs inside dwm.exe, hooks uDWM.dll.
+#define DWMX_BUILD
+#include "engine.h"
+#include "config.h"
+#include "shared.h"
+#include "../third_party/minhook/include/MinHook.h"
+#include <d2d1.h>
+#include <psapi.h>
+#include <sddl.h>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+// ---------- logging ----------
+wchar_t g_dataDir[MAX_PATH];
+SRWLOCK g_logLock = SRWLOCK_INIT;
+
+void Log(const wchar_t* fmt, ...) {
+    wchar_t line[1024];
+    SYSTEMTIME t; GetLocalTime(&t);
+    int n = swprintf(line, 1024, L"%02d:%02d:%02d.%03d ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    va_list ap; va_start(ap, fmt);
+    _vsnwprintf_s(line + n, 1024 - n, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    OutputDebugStringW(line);
+    AcquireSRWLockExclusive(&g_logLock);
+    wchar_t path[MAX_PATH];
+    swprintf(path, MAX_PATH, L"%s\\engine.log", g_dataDir);
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path, L"a, ccs=UTF-8") == 0 && f) { fwprintf(f, L"%s\n", line); fclose(f); }
+    ReleaseSRWLockExclusive(&g_logLock);
+}
+
+// ---------- resolved uDWM internals ----------
+struct Syms {
+    void* GetRadiusFromCornerStyle;
+    void* GetRoundedBorderColor;
+    void* TreatAsActiveWindow;
+    void* GetShadowParameters;
+    void* UpdateWindowVisuals;
+    void* GetWindowData;
+    void* FindWindowDataByHwnd;
+    void* WindowDataOnColorizationUpdated;
+    void** DesktopManagerInstance;
+    CRITICAL_SECTION* DwmInstanceLock;
+} S;
+
+struct Layout {
+    size_t tlwWindowData = 0;   // CTopLevelWindow -> CWindowData*
+    size_t wdHwnd = 0x28;       // CWindowData -> HWND
+    size_t wdTopLevel = 0x1b8;  // CWindowData -> CTopLevelWindow*
+    size_t dmWindowList = 0x1a8;// CDesktopManager -> CWindowList*
+} L;
+
+using GetRadius_t = float(__fastcall*)(void* tlw);
+using GetBorderColor_t = D2D1_COLOR_F*(__fastcall*)(void* tlw, D2D1_COLOR_F* out);
+using TreatActive_t = bool(__fastcall*)(void* tlw);
+using GetShadowParams_t = void(__fastcall*)(int style, int dpi, float* radius, float* offsetY, float* opA, float* opB);
+using UpdateWindowVisuals_t = HRESULT(__fastcall*)(void* tlw, void* a2, void* a3, void* a4);
+using FindWD_t = void*(__fastcall*)(void* list, HWND hwnd);
+using WDOnColor_t = void(__fastcall*)(void* wd);
+
+GetRadius_t o_GetRadius;
+GetBorderColor_t o_GetBorderColor;
+GetShadowParams_t o_GetShadowParams;
+UpdateWindowVisuals_t o_UpdateWindowVisuals;
+
+// ---------- state ----------
+DwmxShared* g_shared;
+HANDLE g_section, g_event, g_stopEvent, g_worker;
+volatile bool g_enabled;      // false = every hook is a pure passthrough
+volatile bool g_layoutBad;    // a sanity check failed: passthrough forever
+Config g_config;
+volatile bool g_debug;            // [engine] debug=1 in dwmx.ini: log what hooks change
+SRWLOCK g_stateLock = SRWLOCK_INIT;
+std::unordered_map<HWND, DwmxValues> g_api;        // values set through the API
+std::unordered_map<DWORD, std::wstring> g_pidExe;  // pid -> lower-case exe name
+thread_local void* t_currentTlw;                   // window whose visuals are being updated on this thread
+
+HWND HwndOf(void* tlw) {
+    if (!tlw || g_layoutBad) return nullptr;
+    __try {
+        void* wd = *(void**)((char*)tlw + L.tlwWindowData);
+        if (!wd) return nullptr;
+        HWND h = *(HWND*)((char*)wd + L.wdHwnd);
+        if (*(void**)((char*)wd + L.wdTopLevel) != tlw) { g_layoutBad = true; Log(L"layout check failed: wd->tlw != tlw"); return nullptr; }
+        return h;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { g_layoutBad = true; Log(L"layout read faulted"); return nullptr; }
+}
+
+std::wstring ExeOf(HWND h) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    auto it = g_pidExe.find(pid);
+    if (it != g_pidExe.end()) return it->second;
+    std::wstring name;
+    if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        wchar_t buf[MAX_PATH]; DWORD n = MAX_PATH;
+        if (QueryFullProcessImageNameW(p, 0, buf, &n)) {
+            const wchar_t* b = wcsrchr(buf, L'\\');
+            name = b ? b + 1 : buf;
+            for (auto& c : name) c = towlower(c);
+        }
+        CloseHandle(p);
+    }
+    g_pidExe[pid] = name;
+    return name;
+}
+
+// Effective style for one window: API values > [app:exe] rule > [global] rule.
+struct Effective {
+    bool excluded = false;
+    bool hasRadius = false; float radius = 0; bool radiusFromApi = false;
+    bool hasBorder = false; DWORD border = 0;
+    bool hasBorderInactive = false; DWORD borderInactive = 0;
+    ShadowRule shadow;
+    bool hasApiShadow = false; DWMX_SHADOW apiShadow{};
+};
+
+bool Resolve(void* tlw, Effective* e) {
+    if (!g_enabled) return false;
+    HWND h = HwndOf(tlw);
+    if (!h) return false;
+    AcquireSRWLockExclusive(&g_stateLock);
+    const Rule& g = g_config.global;
+    const Rule* app = nullptr;
+    if (!g_config.apps.empty()) {
+        auto it = g_config.apps.find(ExeOf(h));
+        if (it != g_config.apps.end()) app = &it->second;
+    }
+    auto pick = [&](auto Rule::*has, auto Rule::*val, bool& outHas, auto& out) {
+        if (app && app->*has) { outHas = true; out = app->*val; }
+        else if (g.*has) { outHas = true; out = g.*val; }
+    };
+    bool ex = false;
+    pick(&Rule::hasExcluded, &Rule::excluded, ex, e->excluded);
+    pick(&Rule::hasRadius, &Rule::radius, e->hasRadius, e->radius);
+    pick(&Rule::hasBorder, &Rule::border, e->hasBorder, e->border);
+    pick(&Rule::hasBorderInactive, &Rule::borderInactive, e->hasBorderInactive, e->borderInactive);
+    e->shadow = g.shadow;
+    if (app) e->shadow.Merge(app->shadow);
+    auto it = g_api.find(h);
+    if (it != g_api.end()) {
+        const DwmxValues& v = it->second;
+        if (v.mask & SLOT_EXCLUDED) e->excluded = v.excluded != 0;
+        if ((v.mask & SLOT_RADIUS) && v.radius >= 0) { e->hasRadius = true; e->radius = v.radius; e->radiusFromApi = true; }
+        if ((v.mask & SLOT_BORDER) && v.border != DWMX_COLOR_DEFAULT) { e->hasBorder = true; e->border = v.border; }
+        if ((v.mask & SLOT_BORDER_INACTIVE) && v.borderInactive != DWMX_COLOR_DEFAULT) { e->hasBorderInactive = true; e->borderInactive = v.borderInactive; }
+        if (v.mask & SLOT_SHADOW) { e->hasApiShadow = true; e->apiShadow = v.shadow; }
+    }
+    ReleaseSRWLockExclusive(&g_stateLock);
+    return !e->excluded;
+}
+
+D2D1_COLOR_F ToColor(DWORD argb) {
+    return { ((argb >> 16) & 255) / 255.f, ((argb >> 8) & 255) / 255.f, (argb & 255) / 255.f, (argb >> 24) / 255.f };
+}
+
+// ---------- hooks ----------
+float __fastcall Hk_GetRadius(void* tlw) {
+    float r = o_GetRadius(tlw);
+    Effective e;
+    if (!Resolve(tlw, &e) || !e.hasRadius) return r;
+    // Config never rounds windows that asked to stay square; an explicit API call does.
+    if (r <= 0 && !e.radiusFromApi) return r;
+    if (g_debug) Log(L"radius %p: %.1f -> %.1f", HwndOf(tlw), r, e.radius);
+    return e.radius;
+}
+
+D2D1_COLOR_F* __fastcall Hk_GetBorderColor(void* tlw, D2D1_COLOR_F* out) {
+    D2D1_COLOR_F* res = o_GetBorderColor(tlw, out);
+    Effective e;
+    if (!Resolve(tlw, &e)) return res;
+    bool active = ((TreatActive_t)S.TreatAsActiveWindow)(tlw);
+    if (active && e.hasBorder) *out = ToColor(e.border);
+    else if (!active && e.hasBorderInactive) *out = ToColor(e.borderInactive);
+    else if (!active && e.hasBorder && !e.hasBorderInactive) *out = ToColor(e.border);
+    if (g_debug) Log(L"border %p active=%d -> %.2f %.2f %.2f %.2f", HwndOf(tlw), active, out->r, out->g, out->b, out->a);
+    return res;
+}
+
+// Styles 2/3 = active (soft/strong), 4/5 = inactive, 1 = small popup shadow.
+void __fastcall Hk_GetShadowParams(int style, int dpi, float* radius, float* offsetY, float* opA, float* opB) {
+    o_GetShadowParams(style, dpi, radius, offsetY, opA, opB);
+    if (!g_enabled) return;
+    bool active = style == 2 || style == 3;
+    Effective e;
+    bool perWindow = t_currentTlw && Resolve(t_currentTlw, &e);
+    AcquireSRWLockShared(&g_stateLock);
+    ShadowRule sr = perWindow ? e.shadow : g_config.global.shadow;
+    ReleaseSRWLockShared(&g_stateLock);
+    float scale = dpi / 96.f;
+    if (sr.hasSize) *radius *= sr.size;
+    if (sr.hasOffset) *offsetY *= sr.offset;
+    float op = active ? sr.opacityActive : sr.opacityInactive;
+    bool hasOp = active ? sr.hasOpacityActive : sr.hasOpacityInactive;
+    if (hasOp) { *opA *= op; *opB *= op; }
+    if (perWindow && e.hasApiShadow) {
+        const DWMX_SHADOW& a = e.apiShadow;
+        if (a.radius >= 0) *radius = a.radius * scale;
+        if (!std::isnan(a.offsetY)) *offsetY = a.offsetY * scale;
+        float o = active ? a.opacityActive : a.opacityInactive;
+        if (o >= 0) { float k = *opA > 0 ? o / *opA : 0; *opA = o; *opB = *opB * k; }
+    }
+    *opA = min(max(*opA, 0.f), 1.f);
+    *opB = min(max(*opB, 0.f), 1.f);
+    if (g_debug) Log(L"shadow style=%d dpi=%d window=%p -> r=%.1f y=%.1f a=%.2f b=%.2f", style, dpi, perWindow ? HwndOf(t_currentTlw) : nullptr, *radius, *offsetY, *opA, *opB);
+}
+
+HRESULT __fastcall Hk_UpdateWindowVisuals(void* tlw, void* a2, void* a3, void* a4) {
+    void* prev = t_currentTlw;
+    t_currentTlw = tlw;
+    HRESULT hr = o_UpdateWindowVisuals(tlw, a2, a3, a4);
+    t_currentTlw = prev;
+    return hr;
+}
+
+// ---------- refresh ----------
+void RefreshWindow(HWND h) {
+    if (!S.DesktopManagerInstance || !*S.DesktopManagerInstance) return;
+    EnterCriticalSection(S.DwmInstanceLock);
+    __try {
+        void* list = *(void**)((char*)*S.DesktopManagerInstance + L.dmWindowList);
+        void* wd = list ? ((FindWD_t)S.FindWindowDataByHwnd)(list, h) : nullptr;
+        if (wd) ((WDOnColor_t)S.WindowDataOnColorizationUpdated)(wd);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log(L"refresh faulted for %p", h); }
+    LeaveCriticalSection(S.DwmInstanceLock);
+}
+
+BOOL CALLBACK RefreshEnum(HWND h, LPARAM) { RefreshWindow(h); return TRUE; }
+void RefreshAll() { EnumWindows(RefreshEnum, 0); }
+
+// Rebuilds g_api from shared memory. Returns windows whose values changed.
+std::vector<HWND> SyncApi() {
+    std::unordered_map<HWND, DwmxValues> next;
+    for (DwmxSlot& sl : g_shared->slots) {
+        LONG64 h = sl.hwnd;
+        if (!h) continue;
+        DwmxValues v;
+        if (!DwmxReadSlot(sl, h, &v)) continue;
+        if (!IsWindow((HWND)h) || v.mask == 0) {
+            next[(HWND)h] = {};   // refresh once more so the stock look comes back, then free the slot
+            InterlockedCompareExchange64(&sl.hwnd, 0, h);
+            continue;
+        }
+        next[(HWND)h] = v;
+    }
+    std::vector<HWND> changed;
+    AcquireSRWLockExclusive(&g_stateLock);
+    for (auto& [h, v] : next) {
+        auto it = g_api.find(h);
+        if (it == g_api.end() || memcmp(&it->second, &v, sizeof v) != 0) changed.push_back(h);
+    }
+    for (auto& [h, v] : g_api) if (!next.count(h)) changed.push_back(h);
+    g_api.clear();
+    for (auto& [h, v] : next) if (v.mask) g_api[h] = v;
+    ReleaseSRWLockExclusive(&g_stateLock);
+    return changed;
+}
+
+DWORD WINAPI Worker(void*) {
+    wchar_t ini[MAX_PATH];
+    swprintf(ini, MAX_PATH, L"%s\\dwmx.ini", g_dataDir);
+    HANDLE watch = FindFirstChangeNotificationW(g_dataDir, FALSE, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME);
+    FILETIME lastIni{};
+    for (;;) {
+        HANDLE hs[3] = { g_stopEvent, g_event, watch };
+        DWORD w = WaitForMultipleObjects(watch != INVALID_HANDLE_VALUE ? 3 : 2, hs, FALSE, 2000);
+        if (w == WAIT_OBJECT_0) break;
+        if (w == WAIT_OBJECT_0 + 2) FindNextChangeNotification(watch);
+        // config
+        WIN32_FILE_ATTRIBUTE_DATA fa{};
+        if (GetFileAttributesExW(ini, GetFileExInfoStandard, &fa) && CompareFileTime(&fa.ftLastWriteTime, &lastIni) != 0) {
+            lastIni = fa.ftLastWriteTime;
+            Config c = LoadConfig(ini);
+            AcquireSRWLockExclusive(&g_stateLock);
+            g_config = std::move(c);
+            g_pidExe.clear();
+            g_debug = GetPrivateProfileIntW(L"engine", L"debug", 0, ini) != 0;
+            ReleaseSRWLockExclusive(&g_stateLock);
+            Log(L"config loaded: %zu app rules", g_config.apps.size());
+            RefreshAll();
+        }
+        for (HWND h : SyncApi()) RefreshWindow(h);
+    }
+    if (watch != INVALID_HANDLE_VALUE) FindCloseChangeNotification(watch);
+    return 0;
+}
+
+// ---------- symbols ----------
+bool ModuleStamp(HMODULE m, DWORD* ts, DWORD* size) {
+    auto dos = (IMAGE_DOS_HEADER*)m;
+    auto nt = (IMAGE_NT_HEADERS*)((char*)m + dos->e_lfanew);
+    *ts = nt->FileHeader.TimeDateStamp;
+    *size = nt->OptionalHeader.SizeOfImage;
+    return true;
+}
+
+void* Sym(HMODULE m, const wchar_t* section, const wchar_t* ini, const wchar_t* name) {
+    wchar_t buf[64];
+    GetPrivateProfileStringW(section, name, L"", buf, 64, ini);
+    if (!buf[0]) { Log(L"missing symbol %s", name); return nullptr; }
+    return (char*)m + wcstoull(buf, nullptr, 16);
+}
+
+bool ResolveSymbols() {
+    HMODULE udwm = GetModuleHandleW(L"udwm.dll");
+    if (!udwm) { Log(L"udwm.dll not loaded"); return false; }
+    wchar_t ini[MAX_PATH];
+    swprintf(ini, MAX_PATH, L"%s\\symbols.ini", g_dataDir);
+    DWORD ts, size;
+    ModuleStamp(udwm, &ts, &size);
+    wchar_t sect[64];
+    swprintf(sect, 64, L"udwm.dll-%08X-%08X", ts, size);
+    S.GetRadiusFromCornerStyle = Sym(udwm, sect, ini, L"CTopLevelWindow::GetRadiusFromCornerStyle");
+    S.GetRoundedBorderColor = Sym(udwm, sect, ini, L"CTopLevelWindow::GetRoundedBorderColor");
+    S.TreatAsActiveWindow = Sym(udwm, sect, ini, L"CTopLevelWindow::TreatAsActiveWindow");
+    S.GetShadowParameters = Sym(udwm, sect, ini, L"CWindowBorder::GetShadowParameters");
+    S.UpdateWindowVisuals = Sym(udwm, sect, ini, L"CTopLevelWindow::UpdateWindowVisuals");
+    S.GetWindowData = Sym(udwm, sect, ini, L"CTopLevelWindow::GetWindowData");
+    S.FindWindowDataByHwnd = Sym(udwm, sect, ini, L"CWindowList::FindWindowDataByHwnd");
+    S.WindowDataOnColorizationUpdated = Sym(udwm, sect, ini, L"CWindowData::OnColorizationUpdated");
+    S.DesktopManagerInstance = (void**)Sym(udwm, sect, ini, L"CDesktopManager::s_pDesktopManagerInstance");
+    S.DwmInstanceLock = (CRITICAL_SECTION*)Sym(udwm, sect, ini, L"CDesktopManager::s_csDwmInstance");
+    for (void** p = (void**)&S; p < (void**)(&S + 1); p++) if (!*p) { Log(L"symbols for %s incomplete; run dwmxctl symbols", sect); return false; }
+
+    // CTopLevelWindow::GetWindowData is `mov rax, [rcx+disp32]; ret`.
+    auto b = (const BYTE*)S.GetWindowData;
+    if (b[0] == 0x48 && b[1] == 0x8B && b[2] == 0x81 && b[7] == 0xC3) L.tlwWindowData = *(const DWORD*)(b + 3);
+    else { Log(L"unexpected GetWindowData code"); return false; }
+    Log(L"layout: tlw->wd=%#zx wd->hwnd=%#zx wd->tlw=%#zx dm->list=%#zx", L.tlwWindowData, L.wdHwnd, L.wdTopLevel, L.dmWindowList);
+    return true;
+}
+
+bool Hook(void* target, void* detour, void** orig, const wchar_t* name) {
+    MH_STATUS s = MH_CreateHook(target, detour, orig);
+    if (s != MH_OK) { Log(L"MH_CreateHook %s: %S", name, MH_StatusToString(s)); return false; }
+    return true;
+}
+
+bool CreateSharedState() {
+    // DWM runs as a virtual account; let the interactive user, AppContainers and low-IL apps use the API.
+    SECURITY_ATTRIBUTES sa{ sizeof sa };
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;WD)(A;;GA;;;AC)(A;;GA;;;S-1-15-2-2)S:(ML;;NW;;;LW)", SDDL_REVISION_1, &sd, nullptr);
+    sa.lpSecurityDescriptor = sd;
+    g_section = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(DwmxShared), DWMX_SECTION);
+    bool existed = GetLastError() == ERROR_ALREADY_EXISTS;
+    g_event = CreateEventW(&sa, FALSE, FALSE, DWMX_EVENT);
+    if (sd) LocalFree(sd);
+    if (!g_section || !g_event) { Log(L"shared state: %lu", GetLastError()); return false; }
+    g_shared = (DwmxShared*)MapViewOfFile(g_section, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(DwmxShared));
+    if (!g_shared) return false;
+    if (!existed || g_shared->magic != kDwmxMagic) {
+        ZeroMemory(g_shared, sizeof(DwmxShared));
+        g_shared->protocol = DWMX_PROTOCOL;
+        g_shared->magic = kDwmxMagic;
+    }
+    return true;
+}
+
+} // namespace
+
+
+bool EngineStart(HMODULE self) {
+    // Data dir = folder of this dll (installed to %ProgramData%\dwmx by dwmxctl).
+    GetModuleFileNameW(self, g_dataDir, MAX_PATH);
+    if (wchar_t* s = wcsrchr(g_dataDir, L'\\')) *s = 0;
+    Log(L"engine starting in pid %lu", GetCurrentProcessId());
+    if (!ResolveSymbols()) return false;
+    if (!CreateSharedState()) return false;
+    if (MH_Initialize() != MH_OK) { Log(L"MH_Initialize failed"); return false; }
+    bool ok = Hook(S.GetRadiusFromCornerStyle, (void*)Hk_GetRadius, (void**)&o_GetRadius, L"GetRadius")
+           && Hook(S.GetRoundedBorderColor, (void*)Hk_GetBorderColor, (void**)&o_GetBorderColor, L"GetBorderColor")
+           && Hook(S.GetShadowParameters, (void*)Hk_GetShadowParams, (void**)&o_GetShadowParams, L"GetShadowParams")
+           && Hook(S.UpdateWindowVisuals, (void*)Hk_UpdateWindowVisuals, (void**)&o_UpdateWindowVisuals, L"UpdateWindowVisuals");
+    if (!ok) { MH_Uninitialize(); return false; }
+    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) { Log(L"MH_EnableHook failed"); MH_Uninitialize(); return false; }
+    g_enabled = true;
+    g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_worker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
+    InterlockedExchange(&g_shared->enginePid, (LONG)GetCurrentProcessId());
+    Log(L"engine running");
+    return true;
+}
+
+// Called by dwmxctl through a remote thread before FreeLibrary.
+extern "C" __declspec(dllexport) DWORD WINAPI DwmxEngineStop(void*) {
+    Log(L"engine stopping");
+    if (g_shared) InterlockedExchange(&g_shared->enginePid, 0);
+    g_enabled = false;
+    if (g_stopEvent) { SetEvent(g_stopEvent); WaitForSingleObject(g_worker, 5000); }
+    RefreshAll();                       // stock look back while hooks still pass through
+    MH_DisableHook(MH_ALL_HOOKS);
+    Sleep(300);                         // let any thread inside a detour leave it
+    MH_Uninitialize();
+    RefreshAll();
+    Log(L"engine stopped");
+    return 0;
+}

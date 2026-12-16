@@ -1,0 +1,17 @@
+@echo off
+rem Builds out\dwmx.dll, out\dwmx.lib, out\dwmxctl.exe, out\dwmxtest.exe
+setlocal
+set "VCVARS=C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Auxiliary\Build\vcvars64.bat"
+call "%VCVARS%" >nul 2>nul
+cd /d %~dp0
+if not exist out mkdir out
+if not exist build mkdir build
+set CF=/nologo /std:c++20 /EHsc /O2 /W3 /utf-8 /MT /DUNICODE /D_UNICODE /Fo:build\
+set MH=third_party\minhook\src\hook.c third_party\minhook\src\buffer.c third_party\minhook\src\trampoline.c third_party\minhook\src\hde\hde64.c
+
+cl %CF% /LD src\dllmain.cpp src\engine.cpp src\config.cpp src\api.cpp %MH% /Fe:out\dwmx.dll /link user32.lib advapi32.lib || exit /b 1
+cl %CF% src\dwmxctl.cpp /Fe:out\dwmxctl.exe /link dbghelp.lib advapi32.lib || exit /b 1
+cl %CF% tests\dwmxtest.cpp /Fe:out\dwmxtest.exe /link out\dwmx.lib user32.lib gdi32.lib || exit /b 1
+copy /Y "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\dbghelp.dll" out\ >nul
+copy /Y "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\symsrv.dll" out\ >nul
+echo Build OK
