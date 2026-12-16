@@ -29,6 +29,10 @@ using SendSetOpacity_t = HRESULT(__fastcall*)(void* visual, double opacity);
 using EnsureRenderData_t = HRESULT(__fastcall*)(void* t3d);
 using DrawBitmapCreate_t = HRESULT(__fastcall*)(void* image, void** out);
 using CviUpdate_t = HRESULT(__fastcall*)(void* cvi, const RectF* rect, void* a3, void* a4, void* a5, void* a6, int a7);
+using OffsetUpdated_t = HRESULT(__fastcall*)(void* t3d, bool flag);
+using StartAnimation_t = HRESULT(__fastcall*)(void* t3d, int type);
+using ValidateVisual_t = HRESULT(__fastcall*)(void* t3d);
+using GlobalTime_t = HRESULT(__fastcall*)(void* visual);
 using SetClip_t = HRESULT(__fastcall*)(void* visualProxy, void* geometry);
 using CreateProxy_t = HRESULT(__fastcall*)(void* compositor, void** out);
 using MeshUpdate_t = HRESULT(__fastcall*)(void* mesh, void* unused, const P3* pos, const P2* uv, UINT count, const UINT* idx, UINT idxCount);
@@ -46,6 +50,8 @@ EnsureRenderData_t o_EnsureRenderData;
 DrawBitmapCreate_t o_DrawBitmapCreate;
 CviUpdate_t o_CviUpdate;
 SetClip_t o_SetClip;
+OffsetUpdated_t o_OffsetUpdated;
+ValidateVisual_t o_ValidateVisual;
 
 volatile bool g_on;
 GenieConfig g_cfg;
@@ -53,9 +59,27 @@ SRWLOCK g_cfgLock = SRWLOCK_INIT;
 thread_local void* t_lastT3d;     // set by EnsureSecondaryWindowRepresentation, consumed by GetAnimationIds
 thread_local void* t_ensure;      // CTopLevelWindow3D inside EnsureRenderData
 
-enum { ANIM_MINIMIZE = 3, ANIM_RESTORE = 5 };
+enum { ANIM_MINIMIZE = 3, ANIM_RESTORE = 5, ANIM_MOVE_START = 10, ANIM_MOVE_END = 11 };
+enum { KIND_GENIE = 0, KIND_WOBBLE = 1 };
+constexpr int WN = 4;                 // wobble control cells per side
+constexpr int WV = WN + 1;
+
+struct Wobble {
+    float dx[WV * WV]{}, dy[WV * WV]{}, vx[WV * WV]{}, vy[WV * WV]{};
+    int anchor = -1;               // control point that follows the cursor (-1 after the drag)
+    bool haveLT = false;
+    float lastL = 0, lastT = 0;
+    LARGE_INTEGER last{};
+    int w0 = 0, h0 = 0;            // window size when the drag began (a change means a resize)
+    bool endRequested = false, ending = false, finished = false;
+    bool registered = false;       // on DWM's global frame timer
+    LARGE_INTEGER settle0{};
+};
 
 struct Warp {
+    int kind = KIND_GENIE;
+    Wobble wob;
+    HWND hwnd = nullptr;
     int type = 0;
     LARGE_INTEGER t0{};
     DWORD duration = 500;
@@ -149,7 +173,87 @@ void BuildGrid(int n, const Warp& w, const RECT& button, float p, const GenieCon
     }
 }
 
-void EndWarp(Warp& w) { Rel(w.group); Rel(w.mesh); }
+
+// ---- wobbly windows ----
+
+HWND HwndOf(void* t3d) {
+    __try {
+        char* wd = *(char**)((char*)t3d + 0x120);
+        return wd ? *(HWND*)(wd + 0x28) : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+
+bool InMoveDrag(HWND h) {
+    if (!h) return false;
+    GUITHREADINFO gi{ sizeof(gi) };
+    if (!GetGUIThreadInfo(GetWindowThreadProcessId(h, nullptr), &gi) || !(gi.flags & GUI_INMOVESIZE) || !gi.hwndMoveSize) return false;
+    return gi.hwndMoveSize == h || GetAncestor(gi.hwndMoveSize, GA_ROOT) == h;
+}
+
+void StepWobble(Wobble& b, float dL, float dT, float dt, const GenieConfig& c) {
+    // The window moved by (dL, dT): free points stay where they were in screen space.
+    for (int i = 0; i < WV * WV; i++) if (i != b.anchor) { b.dx[i] -= dL; b.dy[i] -= dT; }
+    const float h = 1.f / 480;
+    int steps = (int)(dt / h) + 1; if (steps > 48) steps = 48;
+    float hh = dt / steps;
+    float ax[WV * WV], ay[WV * WV];
+    for (int s = 0; s < steps; s++) {
+        for (int j = 0; j < WV; j++) for (int i = 0; i < WV; i++) {
+            int k = j * WV + i;
+            float fx = -c.wobblyRestore * b.dx[k] - c.wobblyDamping * b.vx[k];
+            float fy = -c.wobblyRestore * b.dy[k] - c.wobblyDamping * b.vy[k];
+            const int nb[4][2] = { { i - 1, j }, { i + 1, j }, { i, j - 1 }, { i, j + 1 } };
+            for (auto& q : nb) {
+                if (q[0] < 0 || q[0] >= WV || q[1] < 0 || q[1] >= WV) continue;
+                int m = q[1] * WV + q[0];
+                fx += c.wobblyStiffness * (b.dx[m] - b.dx[k]);
+                fy += c.wobblyStiffness * (b.dy[m] - b.dy[k]);
+            }
+            ax[k] = fx; ay[k] = fy;
+        }
+        for (int k = 0; k < WV * WV; k++) {
+            if (k == b.anchor) { b.dx[k] = b.dy[k] = b.vx[k] = b.vy[k] = 0; continue; }
+            b.vx[k] += ax[k] * hh; b.vy[k] += ay[k] * hh;
+            b.dx[k] += b.vx[k] * hh; b.dy[k] += b.vy[k] * hh;
+        }
+    }
+}
+
+float CatmullRom(float p0, float p1, float p2, float p3, float t) {
+    return 0.5f * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t + (-p0 + 3 * p1 - 3 * p2 + p3) * t * t * t);
+}
+
+float SampleField(const float* f, float u, float v) {
+    float gx = u * WN, gy = v * WN;
+    int ix = (int)gx, iy = (int)gy;
+    if (ix > WN - 1) ix = WN - 1;
+    if (iy > WN - 1) iy = WN - 1;
+    float fx = gx - ix, fy = gy - iy;
+    auto at = [&](int x, int y) { x = x < 0 ? 0 : x > WN ? WN : x; y = y < 0 ? 0 : y > WN ? WN : y; return f[y * WV + x]; };
+    float r[4];
+    for (int m = 0; m < 4; m++) r[m] = CatmullRom(at(ix - 1, iy - 1 + m), at(ix, iy - 1 + m), at(ix + 1, iy - 1 + m), at(ix + 2, iy - 1 + m), fx);
+    return CatmullRom(r[0], r[1], r[2], r[3], fy);
+}
+
+void BuildWobbleGrid(int n, const Warp& w, float fade) {
+    int vn = n + 1;
+    g_pos.resize(vn * vn); g_uv.resize(vn * vn);
+    BuildIndices(n);
+    for (int j = 0; j < vn; j++) for (int i = 0; i < vn; i++) {
+        float u = (float)i / n, v = (float)j / n;
+        float tx = Lerp(w.cvi.l, w.cvi.r, u), ty = Lerp(w.cvi.t, w.cvi.b, v);
+        g_uv[j * vn + i] = { tx, ty };
+        g_pos[j * vn + i] = { tx + SampleField(w.wob.dx, u, v) * fade, ty + SampleField(w.wob.dy, u, v) * fade, 0 };
+    }
+}
+
+
+void* g_wobblePending;   // t3d we are starting a move animation for
+
+void EndWarp(void* t3d, Warp& w) {
+    if (w.kind == KIND_WOBBLE && w.wob.registered) { ((GlobalTime_t)S.UnregisterGlobalTime)(t3d); w.wob.registered = false; }
+    Rel(w.group); Rel(w.mesh);
+}
 
 HRESULT EnsureMesh(Warp& w) {
     if (w.mesh) return S_OK;
@@ -157,7 +261,7 @@ HRESULT EnsureMesh(Warp& w) {
     HRESULT hr = ((CreateProxy_t)S.CreateMeshGeometry2dProxy)(comp, &w.mesh);
     if (SUCCEEDED(hr)) hr = ((CreateProxy_t)S.CreateGeometry2dGroupProxy)(comp, &w.group);
     if (SUCCEEDED(hr)) hr = ((GroupUpdate_t)S.Geometry2dGroupUpdate)(w.group, w.mesh);
-    if (FAILED(hr)) EndWarp(w);
+    if (FAILED(hr)) { Rel(w.group); Rel(w.mesh); }
     return hr;
 }
 
@@ -178,16 +282,37 @@ HRESULT __fastcall Hk_GetAnimationIds(void* unused, int type, int* sb, int* tgt)
     if (!g_on || !t3d) return hr;
     __try {
         auto it = g_warps.find(t3d);
-        if (it != g_warps.end()) { EndWarp(it->second); g_warps.erase(it); }
         GenieConfig c = Cfg();
-        if (!c.enabled || (type != ANIM_MINIMIZE && type != ANIM_RESTORE)) return hr;
+        if (type == ANIM_MOVE_END && it != g_warps.end() && it->second.kind == KIND_WOBBLE && c.wobbly) {
+            // The drag is over: keep the jelly, let go of the anchor and settle within storyboard 99.
+            Wobble& b = it->second.wob;
+            b.ending = true; b.anchor = -1;
+            QueryPerformanceCounter(&b.settle0);
+            ((ClearInstructions_t)S.ClearInstructions)(t3d);
+            if (c.log) Log(L"wobble settle %p", t3d);
+            return hr;
+        }
+        if (it != g_warps.end()) { EndWarp(t3d, it->second); g_warps.erase(it); }
+        bool wobble = type == ANIM_MOVE_START && c.wobbly && t3d == g_wobblePending;
+        if (!wobble && (!c.enabled || (type != ANIM_MINIMIZE && type != ANIM_RESTORE))) return hr;
         Warp w;
         w.type = type;
         QueryPerformanceCounter(&w.t0);
         w.duration = c.duration;
+        if (wobble) {
+            w.kind = KIND_WOBBLE;
+            w.hwnd = HwndOf(t3d);
+            RECT r{}; GetWindowRect(w.hwnd, &r);
+            w.wob.w0 = r.right - r.left; w.wob.h0 = r.bottom - r.top;
+            POINT cur{}; GetCursorPos(&cur);
+            float gu = r.right > r.left ? (float)(cur.x - r.left) / (r.right - r.left) : 0.5f;
+            float gv = r.bottom > r.top ? (float)(cur.y - r.top) / (r.bottom - r.top) : 0.f;
+            int ai = (int)(Clamp01(gu) * WN + 0.5f), aj = (int)(Clamp01(gv) * WN + 0.5f);
+            w.wob.anchor = aj * WV + ai;
+        }
         g_warps[t3d] = w;
         if (!(c.test & 128)) ((ClearInstructions_t)S.ClearInstructions)(t3d);   // rebuild: our DrawMesh2D replaces the DrawBitmap
-        if (c.log) Log(L"genie start %p type=%d", t3d, type);
+        if (c.log) Log(L"%s start %p type=%d", wobble ? L"wobble" : L"genie", t3d, type);
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log(L"genie start faulted; disabled"); g_on = false; }
     return hr;
 }
@@ -220,7 +345,7 @@ HRESULT __fastcall Hk_DrawBitmapCreate(void* image, void** out) {
         if (SUCCEEDED(hr)) hr = (c.test & 15) == 3 ? o_DrawBitmapCreate(image, out) : ((DrawMeshCreate_t)S.DrawMesh2DCreate)(w.group, image, out);
         if (c.log) Log(L"genie mesh %p cvi=%.0f,%.0f,%.0f,%.0f hr=%08X", t3d, w.cvi.l, w.cvi.t, w.cvi.r, w.cvi.b, hr);
         if (SUCCEEDED(hr)) { w.drawn = true; return hr; }
-        EndWarp(w); g_warps.erase(it);
+        EndWarp(t3d, w); g_warps.erase(it);
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log(L"genie mesh faulted; disabled"); g_on = false; }
     return o_DrawBitmapCreate(image, out);
 }
@@ -229,6 +354,50 @@ void __fastcall Hk_CreateTransformMatrix(void* t3d, M4* out, Vec3* pivot, Vec3* 
     auto it = g_on ? g_warps.find(t3d) : g_warps.end();
     if (it == g_warps.end() || !it->second.drawn) { o_CreateTransformMatrix(t3d, out, pivot, rot, tr, origin, scale); return; }
     Warp& w = it->second;
+    if (w.kind == KIND_WOBBLE) {
+        __try {
+            o_CreateTransformMatrix(t3d, out, pivot, rot, tr, origin, scale);   // neutral storyboard: the window where it is
+            GenieConfig c = Cfg();
+            Wobble& b = w.wob;
+            float L = out->m[3][0], T = out->m[3][1];
+            w.L = L; w.T = T;
+            LARGE_INTEGER now; QueryPerformanceCounter(&now);
+            float dt = 0, dL = 0, dT = 0;
+            if (b.haveLT) {
+                LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+                dt = (float)((now.QuadPart - b.last.QuadPart) / (double)f.QuadPart);
+                if (dt > 0.05f) dt = 0.05f;
+                dL = L - b.lastL; dT = T - b.lastT;
+            }
+            b.haveLT = true; b.lastL = L; b.lastT = T; b.last = now;
+            if (!b.ending) {
+                RECT r{}; GetWindowRect(w.hwnd, &r);
+                bool resized = (r.right - r.left) != b.w0 || (r.bottom - r.top) != b.h0;
+                if (resized) { memset(b.dx, 0, sizeof b.dx); memset(b.dy, 0, sizeof b.dy); memset(b.vx, 0, sizeof b.vx); memset(b.vy, 0, sizeof b.vy); dL = dT = 0; }
+                if (resized || !InMoveDrag(w.hwnd)) {
+                    // Let go: the anchor is released and the jelly settles.
+                    b.ending = true; b.anchor = -1;
+                    QueryPerformanceCounter(&b.settle0);
+                    if (c.log) Log(L"wobble settle %p", t3d);
+                }
+            }
+            if (dt > 0) StepWobble(b, dL, dT, dt, c);
+            float fade = 1;
+            if (b.ending) {
+                float e = (float)NowMs(b.settle0), total = (float)c.wobblySettle;
+                fade = 1 - Smooth((e - (total - 260)) / 220);
+                if (e >= total) b.finished = true;
+            }
+            BuildWobbleGrid(c.grid, w, fade);
+            HRESULT hr = ((MeshUpdate_t)S.MeshGeometry2dUpdate)(w.mesh, nullptr, g_pos.data(), g_uv.data(), (UINT)g_pos.size(), g_idx.data(), (UINT)g_idx.size());
+            if (FAILED(hr)) Log(L"wobble mesh update hr=%08X", hr);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Log(L"wobble frame faulted; disabled");
+            g_on = false;
+            o_CreateTransformMatrix(t3d, out, pivot, rot, tr, origin, scale);
+        }
+        return;
+    }
     __try {
         if (!w.haveRest) {
             // Minimize: DWM's own first frame is the window. Restore: the window is back, neutral arguments.
@@ -260,11 +429,66 @@ void __fastcall Hk_CreateTransformMatrix(void* t3d, M4* out, Vec3* pivot, Vec3* 
 // DWM fades the window during minimize/restore; the genie keeps it opaque until it is inside the button.
 HRESULT __fastcall Hk_SendSetOpacity(void* visual, double opacity) {
     auto it = g_on ? g_warps.find(visual) : g_warps.end();
-    if (it != g_warps.end() && it->second.drawn && !(Cfg().test & 32)) opacity = it->second.opacity;
+    if (it != g_warps.end() && it->second.drawn && it->second.kind == KIND_GENIE && !(Cfg().test & 32)) opacity = it->second.opacity;
     return o_SendSetOpacity(visual, opacity);
 }
 
 // DWM also clips the window to a rectangle that shrinks toward the button; the mesh shapes itself.
+// Every move of a window lands here. While the user drags it (move-size loop) we put it on the mesh by starting
+// DWM's own move animation; while it wobbles, DWM keeps the cached offset frozen, so we keep it current.
+HRESULT __fastcall Hk_OffsetUpdated(void* t3d, bool flag) {
+    HRESULT hr = o_OffsetUpdated(t3d, flag);
+    if (!g_on) return hr;
+    __try {
+        auto it = g_warps.find(t3d);
+        if (it != g_warps.end() && it->second.kind == KIND_WOBBLE) {
+            char* wd = *(char**)((char*)t3d + 0x120);
+            if (wd) memcpy((char*)t3d + 0x110, wd + 0x30, 16);
+            return hr;
+        }
+        GenieConfig c = Cfg();
+        if (!c.wobbly || it != g_warps.end()) return hr;
+        if (*(int*)((char*)t3d + 0x154) != 0 || *((char*)t3d + 0xf8) != 0) return hr;   // DWM is animating it
+        HWND h = HwndOf(t3d);
+        if (!InMoveDrag(h)) return hr;
+        g_wobblePending = t3d;
+        HRESULT sh = ((StartAnimation_t)S.StartAnimation)(t3d, ANIM_MOVE_START);
+        g_wobblePending = nullptr;
+        auto wi = g_warps.find(t3d);
+        if (SUCCEEDED(sh) && wi != g_warps.end() && wi->second.kind == KIND_WOBBLE) {
+            // The move storyboard runs inside dwmcore; DWM's frame timer gives us a frame callback on the UI thread.
+            if (SUCCEEDED(((GlobalTime_t)S.RegisterGlobalTime)(t3d))) wi->second.wob.registered = true;
+        }
+        if (c.log) Log(L"wobble begin %p hwnd=%p hr=%08X", t3d, h, sh);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log(L"wobble begin faulted; disabled"); g_on = false; }
+    return hr;
+}
+
+// Per frame for a window on DWM's frame timer. The move animation (type 10) has a hard-coded ~250 ms timeline in
+// DWM; while the window wobbles we keep that timeline from completing, so DWM keeps the window on our mesh and
+// keeps calling UpdateAnimatedResources. Once settled we let it complete and DWM ends the animation itself.
+HRESULT __fastcall Hk_ValidateVisual(void* t3d) {
+    if (!g_on) return o_ValidateVisual(t3d);
+    __try {
+        auto it = g_warps.find(t3d);
+        if (it != g_warps.end() && it->second.kind == KIND_WOBBLE && !it->second.wob.finished) {
+            char* tl = *(char**)((char*)t3d + 0x140);
+            if (tl) tl[0x48] = 0;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log(L"wobble keepalive faulted; disabled"); g_on = false; }
+    HRESULT hr = o_ValidateVisual(t3d);
+    if (!g_on) return hr;
+    __try {
+        auto it = g_warps.find(t3d);
+        if (it != g_warps.end() && it->second.kind == KIND_WOBBLE && *(void**)((char*)t3d + 0x140) == nullptr) {
+            if (Cfg().log) Log(L"wobble done %p", t3d);
+            EndWarp(t3d, it->second);
+            g_warps.erase(it);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log(L"wobble validate faulted; disabled"); g_on = false; }
+    return hr;
+}
+
 HRESULT __fastcall Hk_SetClip(void* proxy, void* geometry) {
     if (g_on && geometry && !(Cfg().test & 64)) {
         for (auto& [t3d, w] : g_warps)
@@ -290,6 +514,8 @@ bool GenieStart(const GenieSyms& syms, GenieHook hook) {
         { S.DrawBitmapCreate, (void*)Hk_DrawBitmapCreate, (void**)&o_DrawBitmapCreate, L"DrawBitmapCreate" },
         { S.CviUpdate, (void*)Hk_CviUpdate, (void**)&o_CviUpdate, L"CviUpdate" },
         { S.SetClip, (void*)Hk_SetClip, (void**)&o_SetClip, L"SetClip" },
+        { S.OnOffsetUpdated, (void*)Hk_OffsetUpdated, (void**)&o_OffsetUpdated, L"OnOffsetUpdated" },
+        { S.ValidateVisual, (void*)Hk_ValidateVisual, (void**)&o_ValidateVisual, L"ValidateVisual" },
     };
     bool ok = true;
     for (int i = 0; i < (int)(sizeof(hs) / sizeof(hs[0])); i++) {
@@ -311,7 +537,18 @@ void GenieSetConfig(const GenieConfig& c) {
 // Called with hooks still active, before they are removed. Render data that still holds our DrawMesh2D keeps
 // its own references to the mesh; it is dropped with the window's next render data rebuild.
 void GenieStop() {
-    g_on = false;
-    for (auto& [t3d, w] : g_warps) EndWarp(w);
-    g_warps.clear();
+    // Windows still on a wobble mesh: flatten them and finish their move animation the stock way.
+    EnterCriticalSection(S.DwmLock);
+    __try {
+        g_on = false;
+        for (auto& [t3d, w] : g_warps) {
+            if (w.kind != KIND_WOBBLE || !w.mesh) continue;
+            BuildWobbleGrid(Cfg().grid, w, 0);
+            ((MeshUpdate_t)S.MeshGeometry2dUpdate)(w.mesh, nullptr, g_pos.data(), g_uv.data(), (UINT)g_pos.size(), g_idx.data(), (UINT)g_idx.size());
+
+        }
+        for (auto& [t3d, w] : g_warps) EndWarp(t3d, w);
+        g_warps.clear();
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log(L"genie stop faulted"); }
+    LeaveCriticalSection(S.DwmLock);
 }

@@ -378,6 +378,12 @@ DWORD WINAPI Worker(void*) {
             gc.duration = GetPrivateProfileIntW(L"animations", L"genie_duration", 520, ini);
             gc.test = GetPrivateProfileIntW(L"animations", L"genie_test", 0, ini);
             gc.grid = GetPrivateProfileIntW(L"animations", L"genie_grid", 20, ini);
+            gc.wobbly = anc.wobbly;
+            gc.wobblySettle = anc.wobblySettle;
+            wchar_t fv[32];
+            GetPrivateProfileStringW(L"animations", L"wobbly_stiffness", L"260", fv, 32, ini); gc.wobblyStiffness = (float)_wtof(fv);
+            GetPrivateProfileStringW(L"animations", L"wobbly_restore", L"35", fv, 32, ini); gc.wobblyRestore = (float)_wtof(fv);
+            GetPrivateProfileStringW(L"animations", L"wobbly_damping", L"9", fv, 32, ini); gc.wobblyDamping = (float)_wtof(fv);
             GenieSetConfig(gc);
             ReleaseSRWLockExclusive(&g_stateLock);
             Log(L"config loaded: %zu app rules", g_config.apps.size());
@@ -507,6 +513,11 @@ bool EngineStart(HMODULE self) {
             Sym(udwm, sect, ini, L"CDrawBitmapInstruction::Create"),
             Sym(udwm, sect, ini, L"CCachedVisualImageProxy::Update"),
             Sym(udwm, sect, ini, L"CVisualProxy::SetClip"),
+            Sym(udwm, sect, ini, L"CTopLevelWindow3D::OnOffsetUpdated"),
+            Sym(udwm, sect, ini, L"CTopLevelWindow3D::StartAnimation"),
+            Sym(udwm, sect, ini, L"CTopLevelWindow3D::ValidateVisual"),
+            Sym(udwm, sect, ini, L"CDesktopManager::RegisterForGlobalTimeChangeNotification"),
+            Sym(udwm, sect, ini, L"CDesktopManager::UnregisterForGlobalTimeChangeNotification"),
             Sym(udwm, sect, ini, L"CCompositor::CreateMeshGeometry2dProxy"),
             Sym(udwm, sect, ini, L"CMeshGeometry2dProxy::Update"),
             Sym(udwm, sect, ini, L"CCompositor::CreateGeometry2dGroupProxy"),
@@ -514,7 +525,7 @@ bool EngineStart(HMODULE self) {
             Sym(udwm, sect, ini, L"CDrawMesh2DInstruction::Create"),
             Sym(udwm, sect, ini, L"CRenderDataVisual::ClearInstructions"),
             Sym(udwm, sect, ini, L"CBaseObject::Release"),
-            S.DesktopManagerInstance };
+            S.DesktopManagerInstance, S.DwmInstanceLock };
         if (MH_STATUS st = MH_OK; GenieStart(gs, [](void* t, void* d, void** o, const wchar_t* n) { return Hook(t, d, o, n) && MH_EnableHook(t) == MH_OK; })) Log(L"genie ready");
         else { (void)st; Log(L"genie unavailable"); }
     }

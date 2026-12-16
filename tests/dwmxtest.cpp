@@ -1,3 +1,4 @@
+#include <thread>
 #include <vector>
 // dwmxtest - exercises the API on a hidden-from-input test window.
 // The window sits off-screen, never activates and ignores the mouse, so it cannot interfere with the desktop.
@@ -166,6 +167,33 @@ struct Dup {
     }
 };
 
+// dwmxtest drag: keyboard move (SC_MOVE + arrow keys) of an off-to-the-side window; the mouse is never touched.
+static int Drag() {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hbrBackground = CreateSolidBrush(RGB(255, 0, 255));
+    wc.lpszClassName = L"dwmxdrag";
+    RegisterClassW(&wc);
+    HWND h = CreateWindowExW(WS_EX_TOPMOST, wc.lpszClassName, L"dwmx drag", WS_OVERLAPPEDWINDOW, 980, 520, 600, 400, nullptr, nullptr, wc.hInstance, nullptr);
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    Sleep(400);
+    DWORD tid = GetWindowThreadProcessId(h, nullptr);
+    std::thread keys([&] {
+        Sleep(300);
+        for (int i = 0; i < 40; i++) { PostThreadMessageW(tid, WM_KEYDOWN, VK_LEFT, 0); PostMessageW(h, WM_KEYDOWN, VK_LEFT, 0); Sleep(15); }
+        Sleep(300);
+        PostMessageW(h, WM_KEYDOWN, VK_RETURN, 0); PostThreadMessageW(tid, WM_KEYDOWN, VK_RETURN, 0);
+    });
+    PostMessageW(h, WM_SYSCOMMAND, SC_MOVE, 0);
+    DWORD end = GetTickCount() + 3000;
+    while (GetTickCount() < end) { MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } Sleep(5); }
+    keys.join();
+    RECT r; GetWindowRect(h, &r); wprintf(L"window now at %d,%d\n", r.left, r.top);
+    DestroyWindow(h);
+    return 0;
+}
+
 static int AnimShot() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     Dup dup;
@@ -208,6 +236,7 @@ static int AnimShot() {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc > 1 && wcscmp(argv[1], L"animshot") == 0) return AnimShot();
+    if (argc > 1 && wcscmp(argv[1], L"drag") == 0) return Drag();
     if (argc > 1 && wcscmp(argv[1], L"anim") == 0) return Anim(argc > 3 ? _wtoi(argv[2]) : -4000, argc > 3 ? _wtoi(argv[3]) : -4000);
     if (argc > 1 && wcscmp(argv[1], L"demo") == 0) return Demo();
     // dwmxtest glass [stock|glass] [layered] [x y]

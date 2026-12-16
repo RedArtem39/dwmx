@@ -8,6 +8,11 @@ struct GenieConfig {
     float neckPhase = 0.45f;   // share of the animation in which the funnel forms
     int grid = 20;             // mesh cells per side
     int test = 0;              // 1: mesh stays undeformed (debug)
+    bool wobbly = false;       // [animations] wobbly = on
+    DWORD wobblySettle = 1400; // ms after the drag ends (storyboard 99 runs as long)
+    float wobblyStiffness = 260;   // springs between neighbouring control points
+    float wobblyRestore = 35;      // pull of every point back to the window shape
+    float wobblyDamping = 9;       // velocity damping per second
 };
 
 struct GenieSyms {
@@ -19,6 +24,11 @@ struct GenieSyms {
     void* DrawBitmapCreate;
     void* CviUpdate;
     void* SetClip;
+    void* OnOffsetUpdated;
+    void* StartAnimation;
+    void* ValidateVisual;
+    void* RegisterGlobalTime;
+    void* UnregisterGlobalTime;
     void* CreateMeshGeometry2dProxy;
     void* MeshGeometry2dUpdate;
     void* CreateGeometry2dGroupProxy;
@@ -27,6 +37,7 @@ struct GenieSyms {
     void* ClearInstructions;
     void* Release;
     void** DesktopManagerInstance;
+    CRITICAL_SECTION* DwmLock;
 };
 
 using GenieHook = bool (*)(void* target, void* detour, void** orig, const wchar_t* name);

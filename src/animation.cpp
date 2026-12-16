@@ -45,7 +45,7 @@ void LogTransform(int sb, int target, DWORD idx, const TA_TRANSFORM* t, const wc
     }
 }
 
-enum { SB_MINIMIZE = 94, SB_RESTORE = 95, SB_OPEN = 100, SB_CLOSE = 101 };
+enum { SB_MINIMIZE = 94, SB_RESTORE = 95, SB_MOVE_START = 98, SB_MOVE_END = 99, SB_OPEN = 100, SB_CLOSE = 101 };
 enum { TF_BASE = 0x4D00 };
 volatile LONG g_tfMinimize = -1, g_tfRestore = -1;   // DWM's timing ids for those storyboards (seen in GetTransform)   // our timing function ids: TF_BASE + storyboard*2 (+1 = fade curve)
 
@@ -119,6 +119,20 @@ HRESULT WINAPI Hk_GetTransform(HTHEME th, int sb, int target, DWORD idx, TA_TRAN
     }
     if (FAILED(hr)) return hr;
     if (c.log) LogTransform(sb, target, idx, t, L"in ");
+    if (c.wobbly && (sb == SB_MOVE_START || sb == SB_MOVE_END)) {
+        // Wobbly windows: the storyboard is only a clock that keeps the window on its mesh (dwmx moves it).
+        t->dwStartTime = 0;
+        t->dwDurationTime = sb == SB_MOVE_START ? 20000 : c.wobblySettle + 400;   // dwmx finishes first
+        switch (t->eTransformType) {
+        case TATT_OPACITY: { auto o = (TA_TRANSFORM_OPACITY*)t; o->rOpacity = o->rInitialOpacity = 1; break; }
+        case TATT_SCALE_2D: { auto d = (TA_TRANSFORM_2D*)t; d->rX = d->rY = d->rInitialX = d->rInitialY = 1; break; }
+        case TATT_TRANSLATE_2D: { auto d = (TA_TRANSFORM_2D*)t; d->rX = d->rY = d->rInitialX = d->rInitialY = 0; break; }
+        case TATT_CLIP: { auto k = (TA_TRANSFORM_CLIP*)t; k->rInitialLeft = k->rLeft; k->rInitialTop = k->rTop; k->rInitialRight = k->rRight; k->rInitialBottom = k->rBottom; break; }
+        default: break;
+        }
+        if (c.log) LogTransform(sb, target, idx, t, L"out");
+        return hr;
+    }
     const AnimSpec* s = SpecFor(c, sb);
     if (s && s->mode == 1) {                       // none: everything lands instantly
         t->dwStartTime = 0;
@@ -280,6 +294,10 @@ AnimConfig AnimLoadConfig(const wchar_t* ini) {
     ReadSpec(ini, L"close", &c.close);
     ReadSpec(ini, L"minimize", &c.minimize);
     ReadSpec(ini, L"restore", &c.restore);
+    wchar_t wb[16];
+    GetPrivateProfileStringW(L"animations", L"wobbly", L"off", wb, 16, ini);
+    c.wobbly = _wcsicmp(wb, L"on") == 0 || _wcsicmp(wb, L"1") == 0;
+    c.wobblySettle = GetPrivateProfileIntW(L"animations", L"wobbly_settle", 1400, ini);
     return c;
 }
 

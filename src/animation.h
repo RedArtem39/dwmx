@@ -2,7 +2,7 @@
 #include <windows.h>
 
 // One window transition. uDWM reads exactly two transforms per open/close storyboard (scale, opacity).
-// Storyboards (theme class "Animations"): 100 open, 101 close, 94 minimize, 95 restore.
+// Storyboards (theme class "Animations"): 100 open, 101 close, 94 minimize, 95 restore, 98/99 move start/end.
 struct AnimSpec {
     int mode = 0;              // 0 stock, 1 none (instant), 2 custom
     float scale = 1;           // open: start scale; close: end scale
@@ -17,6 +17,8 @@ struct AnimConfig {
     float durationScale = 1;   // [animations] speed: every duration and delay is multiplied by this
     AnimSpec open, close;      // full replacement of the storyboard
     AnimSpec minimize, restore;// duration/curve only (the path to the taskbar button stays DWM's)
+    bool wobbly = false;       // [animations] wobbly = on: move storyboards 98/99 become neutral clocks
+    DWORD wobblySettle = 1400; // ms the window may keep wobbling after the drag ends
 };
 
 bool AnimStart(HMODULE udwm);   // patches uDWM's uxtheme imports
