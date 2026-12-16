@@ -294,7 +294,9 @@ static int WobbleShot() {
     SetPropW(fg, L"dwmx.testdrag", (HANDLE)1);
     RECT r; GetWindowRect(fg, &r);
     for (int i = 1; i <= 60; i++) {
-        SetWindowPos(fg, nullptr, r.left + i * 3, r.top + (i < 30 ? i : 60 - i), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        int sp = GetEnvironmentVariableW(L"DWMX_WOBBLE_FAST", nullptr, 0) ? 14 : 3;
+        int dx = i <= 30 ? i * sp : (60 - i) * sp;
+        SetWindowPos(fg, nullptr, r.left + dx, r.top + (i < 30 ? i : 60 - i), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         pump(16);
         if (i % 15 == 0) measure(L"drag");
     }
