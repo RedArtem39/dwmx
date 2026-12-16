@@ -198,8 +198,6 @@ bool InMoveDrag(HWND h) {
 void StepWobble(Wobble& b, float dL, float dT, float dt, const GenieConfig& c) {
     // The window moved by (dL, dT): free points stay where they were in screen space.
     for (int i = 0; i < WV * WV; i++) if (i != b.anchor) { b.dx[i] -= dL; b.dy[i] -= dT; }
-    float side = (float)min(b.w0, b.h0);
-    float lim = min(120.f, max(24.f, side * 0.18f)), soft = lim * 0.5f;
     const float h = 1.f / 480;
     int steps = (int)(dt / h) + 1; if (steps > 48) steps = 48;
     float hh = dt / steps;
@@ -220,23 +218,8 @@ void StepWobble(Wobble& b, float dL, float dT, float dt, const GenieConfig& c) {
         }
         for (int k = 0; k < WV * WV; k++) {
             if (k == b.anchor) { b.dx[k] = b.dy[k] = b.vx[k] = b.vy[k] = 0; continue; }
-            // Bounded stretch: past half the limit a stiff nonlinear spring takes over, and the limit itself is hard
-            // (a fast fling must not smear the window across the screen).
-            float m = sqrtf(b.dx[k] * b.dx[k] + b.dy[k] * b.dy[k]);
-            if (m > soft) {
-                float e = (m - soft) / (lim - soft);
-                float f = 900.f * e * e * (lim - soft) / m;
-                ax[k] -= f * b.dx[k]; ay[k] -= f * b.dy[k];
-            }
             b.vx[k] += ax[k] * hh; b.vy[k] += ay[k] * hh;
             b.dx[k] += b.vx[k] * hh; b.dy[k] += b.vy[k] * hh;
-            m = sqrtf(b.dx[k] * b.dx[k] + b.dy[k] * b.dy[k]);
-            if (m > lim) {
-                float nx = b.dx[k] / m, ny = b.dy[k] / m;
-                b.dx[k] = nx * lim; b.dy[k] = ny * lim;
-                float out = b.vx[k] * nx + b.vy[k] * ny;
-                if (out > 0) { b.vx[k] -= out * nx; b.vy[k] -= out * ny; }
-            }
         }
     }
 }
