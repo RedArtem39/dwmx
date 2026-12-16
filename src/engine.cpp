@@ -518,6 +518,7 @@ bool EngineStart(HMODULE self) {
             Sym(udwm, sect, ini, L"CTopLevelWindow3D::ValidateVisual"),
             Sym(udwm, sect, ini, L"CDesktopManager::RegisterForGlobalTimeChangeNotification"),
             Sym(udwm, sect, ini, L"CDesktopManager::UnregisterForGlobalTimeChangeNotification"),
+            Sym(udwm, sect, ini, L"CTopLevelWindow::ShowWindow"),
             Sym(udwm, sect, ini, L"CCompositor::CreateMeshGeometry2dProxy"),
             Sym(udwm, sect, ini, L"CMeshGeometry2dProxy::Update"),
             Sym(udwm, sect, ini, L"CCompositor::CreateGeometry2dGroupProxy"),

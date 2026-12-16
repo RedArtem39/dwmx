@@ -123,7 +123,9 @@ struct Dup {
     // Bounding box of magenta pixels over the whole output (step 4 px); returns pixel count, -1 = no new frame.
     RECT box{};
     int topW = 0, botW = 0;
-    const wchar_t* dumpPath = nullptr;   // set to write this frame as a half-size BMP
+    const wchar_t* dumpPath = nullptr;
+    std::vector<BYTE> last; UINT lastPitch = 0;
+    int Luma(int x, int y) { if (last.empty()) return -1; const BYTE* p = &last[y * lastPitch + x * 4]; return (p[0] + p[1] * 2 + p[2]) / 4; }   // set to write this frame as a half-size BMP
     void Dump(const D3D11_MAPPED_SUBRESOURCE& m, const D3D11_TEXTURE2D_DESC& d) {
         int w = d.Width / 2, h = d.Height / 2, stride = (w * 3 + 3) & ~3;
         std::vector<BYTE> px(stride * h);
@@ -160,6 +162,7 @@ struct Dup {
                 if (rowN) { if (!topW) topW = rowN * 4; botW = rowN * 4; }
             }
             if (dumpPath) Dump(m, d);
+            last.assign((const BYTE*)m.pData, (const BYTE*)m.pData + m.RowPitch * d.Height); lastPitch = m.RowPitch;
             ctx->Unmap(staging, 0);
         }
         tex->Release(); res->Release(); dup->ReleaseFrame();
@@ -191,6 +194,38 @@ static int Drag() {
     keys.join();
     RECT r; GetWindowRect(h, &r); wprintf(L"window now at %d,%d\n", r.left, r.top);
     DestroyWindow(h);
+    return 0;
+}
+
+// dwmxtest shadow: a white backdrop window and a dark test window on top of it; prints the brightness profile
+// of the composed screen to the right of the test window (real DWM output, DXGI duplication).
+static int ShadowProbe() {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hbrBackground = CreateSolidBrush(RGB(255, 255, 255));
+    wc.lpszClassName = L"dwmxshadowbg";
+    RegisterClassW(&wc);
+    wc.hbrBackground = CreateSolidBrush(RGB(30, 30, 30));
+    wc.lpszClassName = L"dwmxshadowfg";
+    RegisterClassW(&wc);
+    HWND bg = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"dwmxshadowbg", L"", WS_POPUP, 700, 300, 900, 700, nullptr, nullptr, wc.hInstance, nullptr);
+    HWND fg = CreateWindowExW(WS_EX_TOPMOST, L"dwmxshadowfg", L"dwmx shadow", WS_OVERLAPPEDWINDOW, 850, 400, 500, 400, nullptr, nullptr, wc.hInstance, nullptr);
+    ShowWindow(bg, SW_SHOWNOACTIVATE);
+    ShowWindow(fg, SW_SHOWNOACTIVATE);
+    auto pump = [](DWORD ms) { DWORD end = GetTickCount() + ms; while (GetTickCount() < end) { MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(10); } };
+    pump(900);
+    if (GetEnvironmentVariableW(L"DWMX_GENIE_FIRST", nullptr, 0)) { ShowWindow(fg, SW_SHOWMINNOACTIVE); pump(900); ShowWindow(fg, SW_SHOWNOACTIVATE); pump(1200); }
+    RECT fb; DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof fb);
+    Dup dup; if (!dup.Init()) return 1;
+    int n = -1; for (int i = 0; i < 50 && n < 0; i++) { InvalidateRect(bg, nullptr, TRUE); UpdateWindow(bg); n = dup.Frame(0, 0, 0); }
+    wprintf(L"frame bounds %d,%d-%d,%d\n", fb.left, fb.top, fb.right, fb.bottom);
+    int y = (fb.top + fb.bottom) / 2;
+    wprintf(L"right of window, y=%d:", y);
+    for (int x = fb.right - 2; x < fb.right + 40; x++) wprintf(L" %d", dup.Luma(x, y));
+    wprintf(L"\n");
+    DestroyWindow(fg); DestroyWindow(bg);
     return 0;
 }
 
@@ -237,6 +272,22 @@ static int AnimShot() {
 int wmain(int argc, wchar_t** argv) {
     if (argc > 1 && wcscmp(argv[1], L"animshot") == 0) return AnimShot();
     if (argc > 1 && wcscmp(argv[1], L"drag") == 0) return Drag();
+    if (argc > 1 && wcscmp(argv[1], L"shadow") == 0) return ShadowProbe();
+    if (argc > 1 && wcscmp(argv[1], L"edge") == 0) {   // dwmxtest edge <class>: shadow profile right of an existing window
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        HWND h = FindWindowW(argc > 2 ? argv[2] : L"CabinetWClass", nullptr);
+        if (!h) { wprintf(L"no window\n"); return 1; }
+        RECT fb; DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof fb);
+        Dup dup; if (!dup.Init()) return 1;
+        int n = -1; for (int i = 0; i < 200 && n < 0; i++) n = dup.Frame(0, 0, 0);
+        wprintf(L"active=%d frame %d,%d-%d,%d\n", GetForegroundWindow() == h, fb.left, fb.top, fb.right, fb.bottom);
+        for (int y = fb.top + 100; y < fb.bottom; y += 150) {
+            wprintf(L"y=%d:", y);
+            for (int x = fb.right - 2; x < fb.right + 30; x++) wprintf(L" %d", dup.Luma(x, y));
+            wprintf(L"\n");
+        }
+        return 0;
+    }
     if (argc > 1 && wcscmp(argv[1], L"anim") == 0) return Anim(argc > 3 ? _wtoi(argv[2]) : -4000, argc > 3 ? _wtoi(argv[3]) : -4000);
     if (argc > 1 && wcscmp(argv[1], L"demo") == 0) return Demo();
     // dwmxtest glass [stock|glass] [layered] [x y]

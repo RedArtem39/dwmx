@@ -33,6 +33,7 @@ using OffsetUpdated_t = HRESULT(__fastcall*)(void* t3d, bool flag);
 using StartAnimation_t = HRESULT(__fastcall*)(void* t3d, int type);
 using ValidateVisual_t = HRESULT(__fastcall*)(void* t3d);
 using GlobalTime_t = HRESULT(__fastcall*)(void* visual);
+using TlwShowWindow_t = HRESULT(__fastcall*)(void* tlw, bool show);
 using SetClip_t = HRESULT(__fastcall*)(void* visualProxy, void* geometry);
 using CreateProxy_t = HRESULT(__fastcall*)(void* compositor, void** out);
 using MeshUpdate_t = HRESULT(__fastcall*)(void* mesh, void* unused, const P3* pos, const P2* uv, UINT count, const UINT* idx, UINT idxCount);
@@ -73,6 +74,9 @@ struct Wobble {
     int w0 = 0, h0 = 0;            // window size when the drag began (a change means a resize)
     bool endRequested = false, ending = false, finished = false;
     bool registered = false;       // on DWM's global frame timer
+    bool handoff = false;          // still: the real window (with its blur) is shown under the fading mesh
+    LARGE_INTEGER handoff0{};
+    float meshOpacity = 1;
     LARGE_INTEGER settle0{};
 };
 
@@ -252,6 +256,9 @@ void* g_wobblePending;   // t3d we are starting a move animation for
 
 void EndWarp(void* t3d, Warp& w) {
     if (w.kind == KIND_WOBBLE && w.wob.registered) { ((GlobalTime_t)S.UnregisterGlobalTime)(t3d); w.wob.registered = false; }
+    // We may have sent our own opacity to this visual (genie fade, wobble hand-off); DWM only re-sends when its
+    // stored value changes, so put DWM's value back or the next animation of this window would be invisible.
+    if (w.kind == KIND_WOBBLE ? w.wob.meshOpacity < 1 || w.wob.handoff : w.drawn) o_SendSetOpacity(t3d, *(double*)((char*)t3d + 0x78));
     Rel(w.group); Rel(w.mesh);
 }
 
@@ -383,10 +390,31 @@ void __fastcall Hk_CreateTransformMatrix(void* t3d, M4* out, Vec3* pivot, Vec3* 
             }
             if (dt > 0) StepWobble(b, dL, dT, dt, c);
             float fade = 1;
-            if (b.ending) {
-                float e = (float)NowMs(b.settle0), total = (float)c.wobblySettle;
-                fade = 1 - Smooth((e - (total - 260)) / 220);
-                if (e >= total) b.finished = true;
+            if (b.ending && dt > 0) {
+                // Calm down smoothly: an exponential pull toward rest that grows over time (no snap at the end),
+                // and finish only once the window really is still, so handing it back to DWM is invisible.
+                float e = (float)NowMs(b.settle0) / 1000.f;
+                float calm = expf(-dt * Lerp(0.f, 7.f, Clamp01(e / 0.9f)));
+                float maxD = 0, maxV = 0;
+                for (int k = 0; k < WV * WV; k++) {
+                    b.dx[k] *= calm; b.dy[k] *= calm; b.vx[k] *= calm; b.vy[k] *= calm;
+                    maxD = max(maxD, max(fabsf(b.dx[k]), fabsf(b.dy[k])));
+                    maxV = max(maxV, max(fabsf(b.vx[k]), fabsf(b.vy[k])));
+                }
+                bool still = maxD < 0.35f && maxV < 6.f;
+                // Safety net only: a window that somehow never calms is eased flat over 300 ms.
+                float cap = c.wobblySettle / 1000.f;
+                if (e > cap) { fade = 1 - Smooth((e - cap) / 0.3f); if (fade <= 0) still = true; }
+                if (still && !b.handoff) {
+                    memset(b.dx, 0, sizeof b.dx); memset(b.dy, 0, sizeof b.dy);
+                    b.handoff = true; QueryPerformanceCounter(&b.handoff0);
+                }
+                if (b.handoff) {
+                    fade = 0;
+                    float k = (float)NowMs(b.handoff0) / 180.f;
+                    b.meshOpacity = 1 - Smooth(k);
+                    if (k >= 1) b.finished = true;
+                }
             }
             BuildWobbleGrid(c.grid, w, fade);
             HRESULT hr = ((MeshUpdate_t)S.MeshGeometry2dUpdate)(w.mesh, nullptr, g_pos.data(), g_uv.data(), (UINT)g_pos.size(), g_idx.data(), (UINT)g_idx.size());
@@ -444,6 +472,19 @@ HRESULT __fastcall Hk_OffsetUpdated(void* t3d, bool flag) {
         if (it != g_warps.end() && it->second.kind == KIND_WOBBLE) {
             char* wd = *(char**)((char*)t3d + 0x120);
             if (wd) memcpy((char*)t3d + 0x110, wd + 0x30, 16);
+            Warp& w = it->second;
+            Wobble& b = w.wob;
+            if (b.ending && InMoveDrag(w.hwnd)) {
+                // Grabbed again while it was still settling: back to dragging, keeping the jelly's current state.
+                b.ending = b.handoff = b.finished = b.endRequested = false;
+                RECT r{}; GetWindowRect(w.hwnd, &r);
+                b.w0 = r.right - r.left; b.h0 = r.bottom - r.top;
+                POINT cur{}; GetCursorPos(&cur);
+                float gu = r.right > r.left ? (float)(cur.x - r.left) / (r.right - r.left) : 0.5f;
+                float gv = r.bottom > r.top ? (float)(cur.y - r.top) / (r.bottom - r.top) : 0.f;
+                b.anchor = (int)(Clamp01(gv) * WN + 0.5f) * WV + (int)(Clamp01(gu) * WN + 0.5f);
+                if (Cfg().log) Log(L"wobble regrab %p", t3d);
+            }
             return hr;
         }
         GenieConfig c = Cfg();
@@ -480,6 +521,17 @@ HRESULT __fastcall Hk_ValidateVisual(void* t3d) {
     if (!g_on) return hr;
     __try {
         auto it = g_warps.find(t3d);
+        if (it != g_warps.end() && it->second.kind == KIND_WOBBLE && !it->second.wob.handoff && it->second.wob.meshOpacity < 1) {
+            it->second.wob.meshOpacity = 1;   // regrabbed during the hand-off: the mesh is the window again
+            o_SendSetOpacity(t3d, 1);
+        }
+        if (it != g_warps.end() && it->second.kind == KIND_WOBBLE && it->second.wob.handoff && !it->second.wob.finished) {
+            // DWM hid the real window for the animation; show it again under the mesh and fade the mesh out.
+            char* wd = *(char**)((char*)t3d + 0x120);
+            void* tlw = wd ? *(void**)(wd + 0x1b8) : nullptr;
+            if (tlw) ((TlwShowWindow_t)S.TlwShowWindow)(tlw, true);
+            o_SendSetOpacity(t3d, it->second.wob.meshOpacity);
+        }
         if (it != g_warps.end() && it->second.kind == KIND_WOBBLE && *(void**)((char*)t3d + 0x140) == nullptr) {
             if (Cfg().log) Log(L"wobble done %p", t3d);
             EndWarp(t3d, it->second);

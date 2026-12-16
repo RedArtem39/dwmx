@@ -297,7 +297,7 @@ AnimConfig AnimLoadConfig(const wchar_t* ini) {
     wchar_t wb[16];
     GetPrivateProfileStringW(L"animations", L"wobbly", L"off", wb, 16, ini);
     c.wobbly = _wcsicmp(wb, L"on") == 0 || _wcsicmp(wb, L"1") == 0;
-    c.wobblySettle = GetPrivateProfileIntW(L"animations", L"wobbly_settle", 1400, ini);
+    c.wobblySettle = GetPrivateProfileIntW(L"animations", L"wobbly_settle", 2500, ini);
     return c;
 }
 
