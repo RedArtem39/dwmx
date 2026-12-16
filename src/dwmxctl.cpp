@@ -129,23 +129,27 @@ static int Symbols() {
 }
 
 // ---- install ----
-static bool GrantDwm(const std::wstring& path) {
-    // Window Manager group (DWM-n virtual accounts): read+execute, plus write for engine.log.
+static bool GrantSid(const std::wstring& path, const wchar_t* sidStr, DWORD access, DWORD inherit) {
     PSECURITY_DESCRIPTOR sd = nullptr;
     PACL oldAcl = nullptr, newAcl = nullptr;
     if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &oldAcl, nullptr, &sd) != ERROR_SUCCESS) return false;
     PSID sid = nullptr;
-    ConvertStringSidToSidW(L"S-1-5-90-0", &sid);
+    ConvertStringSidToSidW(sidStr, &sid);
     EXPLICIT_ACCESSW ea{};
-    ea.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | FILE_GENERIC_WRITE;
+    ea.grfAccessPermissions = access;
     ea.grfAccessMode = GRANT_ACCESS;
-    ea.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+    ea.grfInheritance = inherit;
     ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
     ea.Trustee.ptstrName = (LPWSTR)sid;
     bool ok = SetEntriesInAclW(1, &ea, oldAcl, &newAcl) == ERROR_SUCCESS &&
               SetNamedSecurityInfoW((LPWSTR)path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, newAcl, nullptr) == ERROR_SUCCESS;
     LocalFree(newAcl); LocalFree(sid); LocalFree(sd);
     return ok;
+}
+
+// Window Manager group (DWM-n virtual accounts): read+execute, plus write for engine.log.
+static bool GrantDwm(const std::wstring& path) {
+    return GrantSid(path, L"S-1-5-90-0", FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | FILE_GENERIC_WRITE, SUB_CONTAINERS_AND_OBJECTS_INHERIT);
 }
 
 static const char kDefaultIni[] =
@@ -178,6 +182,8 @@ static int Install() {
         HANDLE f = CreateFileW(ini.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
         DWORD w; WriteFile(f, kDefaultIni, sizeof kDefaultIni - 1, &w, nullptr); CloseHandle(f);
     }
+    // The settings file is edited without elevation: give the interactive users write access to it.
+    GrantSid(ini, L"S-1-5-4", FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE, NO_INHERITANCE);
     wprintf(L"installed to %s\n", dir.c_str());
     return Symbols();
 }
