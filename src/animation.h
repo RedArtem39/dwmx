@@ -1,12 +1,12 @@
 #pragma once
 #include <windows.h>
 
-// One window transition. Storyboards (theme class "Animations"): 100 open, 101 close, 94 minimize, 95 restore.
+// One window transition. uDWM reads exactly two transforms per open/close storyboard (scale, opacity).
+// Storyboards (theme class "Animations"): 100 open, 101 close, 94 minimize, 95 restore.
 struct AnimSpec {
     int mode = 0;              // 0 stock, 1 none (instant), 2 custom
     float scale = 1;           // open: start scale; close: end scale
     float opacity = 0;         // open: start opacity; close: end opacity
-    float offsetY = 0;         // px; open: starts this far below; close: ends this far below
     DWORD duration = 250;      // ms, motion
     DWORD fade = 150;          // ms, opacity
     float curve[4] = { 0.16f, 1, 0.3f, 1 };   // cubic bezier of the motion

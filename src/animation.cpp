@@ -60,8 +60,8 @@ const AnimSpec* SpecFor(const AnimConfig& c, int sb) {
 
 DWORD Scaled(const AnimConfig& c, DWORD ms) { return (DWORD)(ms * c.durationScale + 0.5f); }
 
-// Open/close storyboards rebuilt from the spec: 0 scale, 1 opacity, 2 translate (when offsetY != 0).
-DWORD CustomCount(const AnimSpec& s) { return s.offsetY != 0 ? 3 : 2; }
+// Open/close storyboards rebuilt from the spec: 0 scale, 1 opacity (CTopLevelWindow3D::StartAnimation reads only these two).
+DWORD CustomCount(const AnimSpec&) { return 2; }
 
 bool CustomTransform(const AnimConfig& c, int sb, const AnimSpec& s, DWORD idx, TA_TRANSFORM* t, DWORD cb) {
     bool open = sb == SB_OPEN;
@@ -83,14 +83,6 @@ bool CustomTransform(const AnimConfig& c, int sb, const AnimSpec& s, DWORD idx, 
         o->header = { TATT_OPACITY, (DWORD)TF_BASE + sb * 2 + 1, start, fade, TATF_HASINITIALVALUES };
         o->rInitialOpacity = open ? s.opacity : 1;
         o->rOpacity = open ? 1 : s.opacity;
-        return true;
-    }
-    if (idx == 2 && cb >= sizeof(TA_TRANSFORM_2D)) {
-        auto x = (TA_TRANSFORM_2D*)t;
-        *x = {};
-        x->header = { TATT_TRANSLATE_2D, (DWORD)TF_BASE + sb * 2, 0, motion, TATF_HASINITIALVALUES };
-        x->rInitialY = open ? s.offsetY : 0;
-        x->rY = open ? 0 : s.offsetY;
         return true;
     }
     return false;
@@ -237,7 +229,7 @@ void AnimStop() {
 // [animations]
 //   speed = 1                         multiplies every duration (stock or custom)
 //   open = stock | none | custom      (also close, minimize, restore)
-//   open_scale = 0.9  open_opacity = 0  open_offset_y = 16  open_duration = 320  open_fade = 160
+//   open_scale = 0.9  open_opacity = 0  open_duration = 320  open_fade = 160
 //   open_curve = 0.16, 1, 0.3, 1      cubic bezier
 // minimize/restore take only _duration and _curve.
 static void ReadSpec(const wchar_t* ini, const wchar_t* name, AnimSpec* s) {
@@ -246,7 +238,6 @@ static void ReadSpec(const wchar_t* ini, const wchar_t* name, AnimSpec* s) {
     if (get(L"")) s->mode = _wcsnicmp(buf, L"none", 4) == 0 ? 1 : _wcsnicmp(buf, L"custom", 6) == 0 ? 2 : 0;
     if (get(L"_scale")) s->scale = (float)_wtof(buf);
     if (get(L"_opacity")) s->opacity = (float)_wtof(buf);
-    if (get(L"_offset_y")) s->offsetY = (float)_wtof(buf);
     if (get(L"_duration")) s->duration = (DWORD)_wtoi(buf);
     if (get(L"_fade")) s->fade = (DWORD)_wtoi(buf);
     if (get(L"_curve")) swscanf_s(buf, L"%f , %f , %f , %f", &s->curve[0], &s->curve[1], &s->curve[2], &s->curve[3]);
@@ -260,10 +251,10 @@ AnimConfig AnimLoadConfig(const wchar_t* ini) {
     c.durationScale = (float)_wtof(sp);
     if (!(c.durationScale >= 0 && c.durationScale <= 10)) c.durationScale = 1;
     // dwmx defaults for "custom": a soft rise on open, a quick sink on close.
-    c.open = { 0, 0.92f, 0, 18, 340, 170, { 0.16f, 1, 0.3f, 1 } };
-    c.close = { 0, 0.95f, 0, 10, 190, 150, { 0.4f, 0, 0.7f, 0.2f } };
-    c.minimize = { 0, 1, 1, 0, 260, 0, { 0.35f, 0, 0.15f, 1 } };
-    c.restore = { 0, 1, 1, 0, 320, 0, { 0.16f, 1, 0.3f, 1 } };
+    c.open = { 0, 0.90f, 0, 340, 170, { 0.16f, 1, 0.3f, 1 } };
+    c.close = { 0, 0.94f, 0, 190, 150, { 0.4f, 0, 0.7f, 0.2f } };
+    c.minimize = { 0, 1, 1, 260, 0, { 0.35f, 0, 0.15f, 1 } };
+    c.restore = { 0, 1, 1, 320, 0, { 0.16f, 1, 0.3f, 1 } };
     ReadSpec(ini, L"open", &c.open);
     ReadSpec(ini, L"close", &c.close);
     ReadSpec(ini, L"minimize", &c.minimize);
