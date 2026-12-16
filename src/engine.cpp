@@ -4,6 +4,7 @@
 #include "config.h"
 #include "shared.h"
 #include "material.h"
+#include "animation.h"
 #include "../third_party/minhook/include/MinHook.h"
 #include <d2d1.h>
 #include <psapi.h>
@@ -14,11 +15,9 @@
 #include <unordered_map>
 #include <vector>
 
-namespace {
-
 // ---------- logging ----------
-wchar_t g_dataDir[MAX_PATH];
-SRWLOCK g_logLock = SRWLOCK_INIT;
+static wchar_t g_dataDir[MAX_PATH];
+static SRWLOCK g_logLock = SRWLOCK_INIT;
 
 void Log(const wchar_t* fmt, ...) {
     wchar_t line[1024];
@@ -35,6 +34,8 @@ void Log(const wchar_t* fmt, ...) {
     if (_wfopen_s(&f, path, L"a, ccs=UTF-8") == 0 && f) { fwprintf(f, L"%s\n", line); fclose(f); }
     ReleaseSRWLockExclusive(&g_logLock);
 }
+
+namespace {
 
 // ---------- resolved uDWM internals ----------
 struct Syms {
@@ -367,6 +368,7 @@ DWORD WINAPI Worker(void*) {
             g_config = std::move(c);
             g_pidExe.clear();
             g_debug = GetPrivateProfileIntW(L"engine", L"debug", 0, ini) != 0;
+            AnimSetConfig(AnimLoadConfig(ini));
             ReleaseSRWLockExclusive(&g_stateLock);
             Log(L"config loaded: %zu app rules", g_config.apps.size());
             RefreshAll();
@@ -480,6 +482,7 @@ bool EngineStart(HMODULE self) {
     if (!ok) { MH_Uninitialize(); return false; }
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) { Log(L"MH_EnableHook failed"); MH_Uninitialize(); return false; }
     g_enabled = true;
+    if (!AnimStart(GetModuleHandleW(L"udwm.dll"))) Log(L"animations unavailable");
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_worker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     InterlockedExchange(&g_shared->enginePid, (LONG)GetCurrentProcessId());
@@ -493,6 +496,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI DwmxEngineStop(void*) {
     if (g_shared) InterlockedExchange(&g_shared->enginePid, 0);
     g_enabled = false;
     if (g_stopEvent) { SetEvent(g_stopEvent); WaitForSingleObject(g_worker, 5000); }
+    AnimStop();
     RefreshAll();                       // stock look back while hooks still pass through
     MH_DisableHook(MH_ALL_HOOKS);
     Sleep(300);                         // let any thread inside a detour leave it

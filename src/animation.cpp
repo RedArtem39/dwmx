@@ -1,0 +1,278 @@
+// Window animations. uDWM reads every open/close/minimize/... storyboard from the theme on each animation start
+// (GetThemeAnimationProperty / GetThemeAnimationTransform / GetThemeTimingFunction, classes "Animations" and
+// "TimingFunction"). We patch those three imports of uDWM.dll and rewrite what it gets back.
+#include "animation.h"
+#include <uxtheme.h>
+#include <cstdio>
+#include <mutex>
+
+void Log(const wchar_t* fmt, ...);   // engine.cpp
+
+namespace {
+
+using GetProp_t = HRESULT(WINAPI*)(HTHEME, int, int, TA_PROPERTY, void*, DWORD, DWORD*);
+using GetTransform_t = HRESULT(WINAPI*)(HTHEME, int, int, DWORD, TA_TRANSFORM*, DWORD, DWORD*);
+using GetTiming_t = HRESULT(WINAPI*)(HTHEME, int, TA_TIMINGFUNCTION*, DWORD, DWORD*);
+
+GetProp_t o_GetProp;
+GetTransform_t o_GetTransform;
+GetTiming_t o_GetTiming;
+void** g_slotProp; void** g_slotTransform; void** g_slotTiming;
+
+SRWLOCK g_lock = SRWLOCK_INIT;
+AnimConfig g_cfg;
+volatile bool g_on;
+
+AnimConfig Cfg() { AcquireSRWLockShared(&g_lock); AnimConfig c = g_cfg; ReleaseSRWLockShared(&g_lock); return c; }
+
+const wchar_t* TypeName(int t) {
+    switch (t) { case TATT_TRANSLATE_2D: return L"translate"; case TATT_SCALE_2D: return L"scale"; case TATT_OPACITY: return L"opacity"; case TATT_CLIP: return L"clip"; }
+    return L"?";
+}
+
+void LogTransform(int sb, int target, DWORD idx, const TA_TRANSFORM* t, const wchar_t* tag) {
+    if (t->eTransformType == TATT_OPACITY) {
+        auto o = (const TA_TRANSFORM_OPACITY*)t;
+        Log(L"anim %s sb=%d tgt=%d #%lu %s tf=%lu start=%lu dur=%lu flags=%x  %.2f -> %.2f", tag, sb, target, idx, TypeName(t->eTransformType),
+            t->dwTimingFunctionId, t->dwStartTime, t->dwDurationTime, t->eFlags, o->rInitialOpacity, o->rOpacity);
+    } else if (t->eTransformType == TATT_TRANSLATE_2D || t->eTransformType == TATT_SCALE_2D) {
+        auto x = (const TA_TRANSFORM_2D*)t;
+        Log(L"anim %s sb=%d tgt=%d #%lu %s tf=%lu start=%lu dur=%lu flags=%x  (%.2f,%.2f) -> (%.2f,%.2f) origin (%.2f,%.2f)", tag, sb, target, idx, TypeName(t->eTransformType),
+            t->dwTimingFunctionId, t->dwStartTime, t->dwDurationTime, t->eFlags, x->rInitialX, x->rInitialY, x->rX, x->rY, x->rOriginX, x->rOriginY);
+    } else {
+        Log(L"anim %s sb=%d tgt=%d #%lu %s tf=%lu start=%lu dur=%lu flags=%x", tag, sb, target, idx, TypeName(t->eTransformType),
+            t->dwTimingFunctionId, t->dwStartTime, t->dwDurationTime, t->eFlags);
+    }
+}
+
+enum { SB_MINIMIZE = 94, SB_RESTORE = 95, SB_OPEN = 100, SB_CLOSE = 101 };
+enum { TF_BASE = 0x4D00 };   // our timing function ids: TF_BASE + storyboard*2 (+1 = fade curve)
+
+const AnimSpec* SpecFor(const AnimConfig& c, int sb) {
+    switch (sb) {
+    case SB_OPEN: return &c.open;
+    case SB_CLOSE: return &c.close;
+    case SB_MINIMIZE: return &c.minimize;
+    case SB_RESTORE: return &c.restore;
+    }
+    return nullptr;
+}
+
+DWORD Scaled(const AnimConfig& c, DWORD ms) { return (DWORD)(ms * c.durationScale + 0.5f); }
+
+// Open/close storyboards rebuilt from the spec: 0 scale, 1 opacity, 2 translate (when offsetY != 0).
+DWORD CustomCount(const AnimSpec& s) { return s.offsetY != 0 ? 3 : 2; }
+
+bool CustomTransform(const AnimConfig& c, int sb, const AnimSpec& s, DWORD idx, TA_TRANSFORM* t, DWORD cb) {
+    bool open = sb == SB_OPEN;
+    DWORD motion = Scaled(c, s.duration), fade = Scaled(c, s.fade);
+    if (idx == 0 && cb >= sizeof(TA_TRANSFORM_2D)) {
+        auto x = (TA_TRANSFORM_2D*)t;
+        *x = {};
+        x->header = { TATT_SCALE_2D, (DWORD)TF_BASE + sb * 2, 0, motion, (TA_TRANSFORM_FLAG)(TATF_HASINITIALVALUES | TATF_HASORIGINVALUES) };
+        x->rInitialX = x->rInitialY = open ? s.scale : 1;
+        x->rX = x->rY = open ? 1 : s.scale;
+        x->rOriginX = x->rOriginY = 0.5f;
+        return true;
+    }
+    if (idx == 1 && cb >= sizeof(TA_TRANSFORM_OPACITY)) {
+        auto o = (TA_TRANSFORM_OPACITY*)t;
+        *o = {};
+        // Close: fade over the end of the motion, so the shrink is visible before the window disappears.
+        DWORD start = open ? 0 : (motion > fade ? motion - fade : 0);
+        o->header = { TATT_OPACITY, (DWORD)TF_BASE + sb * 2 + 1, start, fade, TATF_HASINITIALVALUES };
+        o->rInitialOpacity = open ? s.opacity : 1;
+        o->rOpacity = open ? 1 : s.opacity;
+        return true;
+    }
+    if (idx == 2 && cb >= sizeof(TA_TRANSFORM_2D)) {
+        auto x = (TA_TRANSFORM_2D*)t;
+        *x = {};
+        x->header = { TATT_TRANSLATE_2D, (DWORD)TF_BASE + sb * 2, 0, motion, TATF_HASINITIALVALUES };
+        x->rInitialY = open ? s.offsetY : 0;
+        x->rY = open ? 0 : s.offsetY;
+        return true;
+    }
+    return false;
+}
+
+HRESULT WINAPI Hk_GetProp(HTHEME th, int sb, int target, TA_PROPERTY prop, void* out, DWORD cb, DWORD* cbOut) {
+    HRESULT hr = o_GetProp(th, sb, target, prop, out, cb, cbOut);
+    if (!g_on) return hr;
+    AnimConfig c = Cfg();
+    const AnimSpec* s = SpecFor(c, sb);
+    if (s && s->mode == 2 && (sb == SB_OPEN || sb == SB_CLOSE) && prop == TAP_TRANSFORMCOUNT && out && cb >= 4) {
+        *(DWORD*)out = CustomCount(*s);
+        if (cbOut) *cbOut = 4;
+        hr = S_OK;
+    }
+    if (c.log && SUCCEEDED(hr) && out && cb >= 4) Log(L"anim prop sb=%d tgt=%d prop=%d -> %lu", sb, target, prop, *(DWORD*)out);
+    return hr;
+}
+
+HRESULT WINAPI Hk_GetTransform(HTHEME th, int sb, int target, DWORD idx, TA_TRANSFORM* t, DWORD cb, DWORD* cbOut) {
+    HRESULT hr = o_GetTransform(th, sb, target, idx, t, cb, cbOut);
+    if (!g_on || !t) return hr;
+    AnimConfig c = Cfg();
+    {
+        const AnimSpec* cs = SpecFor(c, sb);
+        if (cs && cs->mode == 2 && (sb == SB_OPEN || sb == SB_CLOSE)) {
+            // Our storyboard may have more transforms than the theme's: build them regardless of the stock result.
+            if (!CustomTransform(c, sb, *cs, idx, t, cb)) return FAILED(hr) ? hr : E_INVALIDARG;
+            if (cbOut) *cbOut = t->eTransformType == TATT_OPACITY ? sizeof(TA_TRANSFORM_OPACITY) : sizeof(TA_TRANSFORM_2D);
+            if (c.log) LogTransform(sb, target, idx, t, L"out");
+            return S_OK;
+        }
+    }
+    if (FAILED(hr)) return hr;
+    if (c.log) LogTransform(sb, target, idx, t, L"in ");
+    const AnimSpec* s = SpecFor(c, sb);
+    if (s && s->mode == 1) {                       // none: everything lands instantly
+        t->dwStartTime = 0;
+        t->dwDurationTime = 0;
+    } else if (s && s->mode == 2 && (sb == SB_OPEN || sb == SB_CLOSE)) {
+        CustomTransform(c, sb, *s, idx, t, cb);
+    } else if (s && s->mode == 2) {                // minimize/restore: our timing on DWM's path
+        t->dwStartTime = 0;
+        t->dwDurationTime = Scaled(c, s->duration);
+        if (t->eTransformType != TATT_OPACITY) t->dwTimingFunctionId = TF_BASE + sb * 2;
+    } else if (c.durationScale != 1.f) {
+        t->dwStartTime = Scaled(c, t->dwStartTime);
+        t->dwDurationTime = Scaled(c, t->dwDurationTime);
+    }
+    if (c.log && (s && s->mode) | (c.durationScale != 1.f)) LogTransform(sb, target, idx, t, L"out");
+    return hr;
+}
+
+HRESULT WINAPI Hk_GetTiming(HTHEME th, int id, TA_TIMINGFUNCTION* f, DWORD cb, DWORD* cbOut) {
+    if (g_on && id >= TF_BASE && id < TF_BASE + 512 && f && cb >= sizeof(TA_CUBIC_BEZIER)) {
+        AnimConfig c = Cfg();
+        int sb = (id - TF_BASE) / 2;
+        bool fadeCurve = (id - TF_BASE) & 1;
+        const AnimSpec* s = SpecFor(c, sb);
+        auto b = (TA_CUBIC_BEZIER*)f;
+        b->header.eTimingFunctionType = TTFT_CUBIC_BEZIER;
+        if (fadeCurve || !s) { b->rX0 = 0.2f; b->rY0 = 0; b->rX1 = 0.4f; b->rY1 = 1; }   // gentle ease-out for opacity
+        else { b->rX0 = s->curve[0]; b->rY0 = s->curve[1]; b->rX1 = s->curve[2]; b->rY1 = s->curve[3]; }
+        if (cbOut) *cbOut = sizeof(TA_CUBIC_BEZIER);
+        return S_OK;
+    }
+    HRESULT hr = o_GetTiming(th, id, f, cb, cbOut);
+    if (!g_on || FAILED(hr) || !f) return hr;
+    AnimConfig c = Cfg();
+    if (c.log && f->eTimingFunctionType == TTFT_CUBIC_BEZIER) {
+        auto b = (const TA_CUBIC_BEZIER*)f;
+        Log(L"anim timing id=%d bezier(%.2f,%.2f,%.2f,%.2f)", id, b->rX0, b->rY0, b->rX1, b->rY1);
+    }
+    return hr;
+}
+
+// Finds the IAT slot of `func` imported by `mod` (by name, any dll that resolves to it).
+void** FindImport(HMODULE mod, const char* func) {
+    auto base = (BYTE*)mod;
+    auto nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return nullptr;
+    for (auto d = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress); d->Name; d++) {
+        auto names = (IMAGE_THUNK_DATA*)(base + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
+        auto slots = (IMAGE_THUNK_DATA*)(base + d->FirstThunk);
+        for (; names->u1.AddressOfData; names++, slots++) {
+            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+            auto byName = (IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData);
+            if (strcmp((const char*)byName->Name, func) == 0) return (void**)&slots->u1.Function;
+        }
+    }
+    // Delay-load imports.
+    auto& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
+    if (!dd.VirtualAddress) return nullptr;
+    for (auto d = (IMAGE_DELAYLOAD_DESCRIPTOR*)(base + dd.VirtualAddress); d->DllNameRVA; d++) {
+        auto names = (IMAGE_THUNK_DATA*)(base + d->ImportNameTableRVA);
+        auto slots = (IMAGE_THUNK_DATA*)(base + d->ImportAddressTableRVA);
+        for (; names->u1.AddressOfData; names++, slots++) {
+            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+            auto byName = (IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData);
+            if (strcmp((const char*)byName->Name, func) == 0) return (void**)&slots->u1.Function;
+        }
+    }
+    return nullptr;
+}
+
+bool Patch(void** slot, void* value) {
+    DWORD old;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) return false;
+    InterlockedExchangePointer(slot, value);
+    VirtualProtect(slot, sizeof(void*), old, &old);
+    return true;
+}
+
+// A delay-load slot may still point at the loader stub; resolve the real export first.
+void* RealExport(const char* name) {
+    HMODULE ux = LoadLibraryW(L"uxtheme.dll");
+    return ux ? (void*)GetProcAddress(ux, name) : nullptr;
+}
+
+} // namespace
+
+bool AnimStart(HMODULE udwm) {
+    g_slotProp = FindImport(udwm, "GetThemeAnimationProperty");
+    g_slotTransform = FindImport(udwm, "GetThemeAnimationTransform");
+    g_slotTiming = FindImport(udwm, "GetThemeTimingFunction");
+    if (!g_slotProp || !g_slotTransform || !g_slotTiming) { Log(L"anim: uxtheme imports of udwm.dll not found"); return false; }
+    o_GetProp = (GetProp_t)RealExport("GetThemeAnimationProperty");
+    o_GetTransform = (GetTransform_t)RealExport("GetThemeAnimationTransform");
+    o_GetTiming = (GetTiming_t)RealExport("GetThemeTimingFunction");
+    if (!o_GetProp || !o_GetTransform || !o_GetTiming) { Log(L"anim: uxtheme exports missing"); return false; }
+    Log(L"anim: slots %p %p %p currently -> %p %p %p", g_slotProp, g_slotTransform, g_slotTiming, *g_slotProp, *g_slotTransform, *g_slotTiming);
+    g_on = true;
+    return Patch(g_slotProp, (void*)Hk_GetProp) && Patch(g_slotTransform, (void*)Hk_GetTransform) && Patch(g_slotTiming, (void*)Hk_GetTiming);
+}
+
+void AnimStop() {
+    g_on = false;
+    if (g_slotProp) Patch(g_slotProp, (void*)o_GetProp);
+    if (g_slotTransform) Patch(g_slotTransform, (void*)o_GetTransform);
+    if (g_slotTiming) Patch(g_slotTiming, (void*)o_GetTiming);
+}
+
+// [animations]
+//   speed = 1                         multiplies every duration (stock or custom)
+//   open = stock | none | custom      (also close, minimize, restore)
+//   open_scale = 0.9  open_opacity = 0  open_offset_y = 16  open_duration = 320  open_fade = 160
+//   open_curve = 0.16, 1, 0.3, 1      cubic bezier
+// minimize/restore take only _duration and _curve.
+static void ReadSpec(const wchar_t* ini, const wchar_t* name, AnimSpec* s) {
+    wchar_t key[64], buf[128];
+    auto get = [&](const wchar_t* suffix) { swprintf(key, 64, L"%s%s", name, suffix); GetPrivateProfileStringW(L"animations", key, L"", buf, 128, ini); return buf[0] != 0; };
+    if (get(L"")) s->mode = _wcsnicmp(buf, L"none", 4) == 0 ? 1 : _wcsnicmp(buf, L"custom", 6) == 0 ? 2 : 0;
+    if (get(L"_scale")) s->scale = (float)_wtof(buf);
+    if (get(L"_opacity")) s->opacity = (float)_wtof(buf);
+    if (get(L"_offset_y")) s->offsetY = (float)_wtof(buf);
+    if (get(L"_duration")) s->duration = (DWORD)_wtoi(buf);
+    if (get(L"_fade")) s->fade = (DWORD)_wtoi(buf);
+    if (get(L"_curve")) swscanf_s(buf, L"%f , %f , %f , %f", &s->curve[0], &s->curve[1], &s->curve[2], &s->curve[3]);
+}
+
+AnimConfig AnimLoadConfig(const wchar_t* ini) {
+    AnimConfig c;
+    c.log = GetPrivateProfileIntW(L"engine", L"debug_anim", 0, ini) != 0;
+    wchar_t sp[32];
+    GetPrivateProfileStringW(L"animations", L"speed", L"1", sp, 32, ini);
+    c.durationScale = (float)_wtof(sp);
+    if (!(c.durationScale >= 0 && c.durationScale <= 10)) c.durationScale = 1;
+    // dwmx defaults for "custom": a soft rise on open, a quick sink on close.
+    c.open = { 0, 0.92f, 0, 18, 340, 170, { 0.16f, 1, 0.3f, 1 } };
+    c.close = { 0, 0.95f, 0, 10, 190, 150, { 0.4f, 0, 0.7f, 0.2f } };
+    c.minimize = { 0, 1, 1, 0, 260, 0, { 0.35f, 0, 0.15f, 1 } };
+    c.restore = { 0, 1, 1, 0, 320, 0, { 0.16f, 1, 0.3f, 1 } };
+    ReadSpec(ini, L"open", &c.open);
+    ReadSpec(ini, L"close", &c.close);
+    ReadSpec(ini, L"minimize", &c.minimize);
+    ReadSpec(ini, L"restore", &c.restore);
+    return c;
+}
+
+void AnimSetConfig(const AnimConfig& c) {
+    AcquireSRWLockExclusive(&g_lock);
+    g_cfg = c;
+    ReleaseSRWLockExclusive(&g_lock);
+}

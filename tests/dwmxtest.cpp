@@ -86,7 +86,26 @@ static int Demo() {
     return 0;
 }
 
+// dwmxtest anim [x y]: show, minimize, restore, maximize, restore, close a non-activating window (off-screen by default).
+static int Anim(int x, int y) {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hbrBackground = (HBRUSH)GetStockObject(GRAY_BRUSH);
+    wc.lpszClassName = L"dwmxanim";
+    RegisterClassW(&wc);
+    HWND h = CreateWindowExW(WS_EX_NOACTIVATE, wc.lpszClassName, L"dwmx anim", WS_OVERLAPPEDWINDOW, x, y, 600, 400, nullptr, nullptr, wc.hInstance, nullptr);
+    auto pump = [](DWORD ms) { DWORD until = GetTickCount() + ms; MSG m; while (GetTickCount() < until) { while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(5); } };
+    const struct { int cmd; const wchar_t* name; } steps[] = { { SW_SHOWNOACTIVATE, L"show" }, { SW_SHOWMINNOACTIVE, L"minimize" }, { SW_SHOWNOACTIVATE, L"restore" } };
+    for (auto& s : steps) { wprintf(L"%s\n", s.name); ShowWindow(h, s.cmd); pump(900); }
+    wprintf(L"close\n");
+    DestroyWindow(h);
+    pump(600);
+    return 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
+    if (argc > 1 && wcscmp(argv[1], L"anim") == 0) return Anim(argc > 3 ? _wtoi(argv[2]) : -4000, argc > 3 ? _wtoi(argv[3]) : -4000);
     if (argc > 1 && wcscmp(argv[1], L"demo") == 0) return Demo();
     // dwmxtest glass [stock|glass] [layered] [x y]
     if (argc > 1 && wcscmp(argv[1], L"glass") == 0)
