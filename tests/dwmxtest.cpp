@@ -229,6 +229,83 @@ static int ShadowProbe() {
     return 0;
 }
 
+// dwmxtest wobble: an acrylic window over a striped backdrop is "dragged" with SetWindowPos while it carries the
+// dwmx.testdrag property (the engine treats that as a move-size drag; the mouse is never touched). Prints, per
+// phase, how much of the stripes shows sharp through the window (blur) and the shadow profile to its right.
+static LRESULT CALLBACK StripeProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        RECT rc; GetClientRect(h, &rc);
+        FillRect(dc, &rc, (HBRUSH)GetStockObject(WHITE_BRUSH));
+        for (int x = 40; x < 640; x += 16) { RECT s{ x, 40, x + 8, 560 }; FillRect(dc, &s, (HBRUSH)GetStockObject(BLACK_BRUSH)); }
+        EndPaint(h, &ps); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static LRESULT CALLBACK CheckerProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        RECT rc; GetClientRect(h, &rc);
+        HBRUSH a = CreateSolidBrush(RGB(220, 60, 40)), b = CreateSolidBrush(RGB(40, 120, 220));
+        for (int y = 0; y < rc.bottom; y += 40) for (int x = 0; x < rc.right; x += 40) { RECT c{ x, y, x + 40, y + 40 }; FillRect(dc, &c, ((x + y) / 40) & 1 ? a : b); }
+        DeleteObject(a); DeleteObject(b);
+        EndPaint(h, &ps); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static int WobbleShot() {
+    bool opaque = GetEnvironmentVariableW(L"DWMX_WOBBLE_OPAQUE", nullptr, 0) > 0;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    WNDCLASSW wc{};
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpfnWndProc = StripeProc; wc.lpszClassName = L"dwmxstripes"; RegisterClassW(&wc);
+    wc.lpfnWndProc = opaque ? CheckerProc : GlassProc; wc.lpszClassName = L"dwmxwobble"; RegisterClassW(&wc);
+    HWND bg = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"dwmxstripes", L"", WS_POPUP, 600, 250, 1000, 650, nullptr, nullptr, wc.hInstance, nullptr);
+    HWND fg = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"dwmxwobble", L"dwmx wobble", WS_OVERLAPPEDWINDOW, 660, 320, 460, 360, nullptr, nullptr, wc.hInstance, nullptr);
+    BOOL dark = TRUE; DwmSetWindowAttribute(fg, 20, &dark, sizeof dark);
+    int sbt = 3; DwmSetWindowAttribute(fg, 38, &sbt, sizeof sbt);
+    MARGINS mg{ -1, -1, -1, -1 }; if (!opaque) DwmExtendFrameIntoClientArea(fg, &mg);
+    ShowWindow(bg, SW_SHOWNOACTIVATE); ShowWindow(fg, SW_SHOWNOACTIVATE);
+    auto pump = [](DWORD ms) { DWORD end = GetTickCount() + ms; while (GetTickCount() < end) { MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(2); } };
+    pump(1000);
+    Dup dup; if (!dup.Init()) return 1;
+    wchar_t dumpDir[MAX_PATH]{}; bool dump = GetEnvironmentVariableW(L"DWMX_DUMP", dumpDir, MAX_PATH) > 0;
+    wchar_t dumpFile[MAX_PATH];
+    DWORD t0 = GetTickCount();
+    auto measure = [&](const wchar_t* phase) {
+        int n = -1; for (int i = 0; i < 100 && n < 0; i++) { MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m); n = dup.Frame(0, 0, 0); }
+        if (dump) { swprintf_s(dumpFile, L"%s\\w_%s_%05lu.bmp", dumpDir, phase, GetTickCount() - t0); dup.dumpPath = dumpFile; n = -1; for (int i = 0; i < 100 && n < 0; i++) n = dup.Frame(0, 0, 0); }
+        RECT fb; DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof fb);
+        // Stripe contrast through the window: max-min luma along a row in the window's middle.
+        int y = opaque ? fb.top + 12 : (fb.top + fb.bottom) / 2, lo = 255, hi = 0;
+        for (int x = fb.left + 60; x < fb.left + 200; x++) { int v = dup.Luma(x - dup.ox, y - dup.oy); lo = min(lo, v); hi = max(hi, v); }
+        wprintf(L"%-7s %5lu ms  stripes through window: %3d  shadow right:", phase, GetTickCount() - t0, hi - lo);
+        int sy = fb.top + 40;
+        for (int x = fb.right - 2; x < fb.right + 24; x += 2) wprintf(L" %d", dup.Luma(x - dup.ox, sy - dup.oy));
+        if (opaque) {   // where the checker content starts, relative to the frame (content alignment)
+            auto isC = [&](int x, int y) { const BYTE* q = &dup.last[(y - dup.oy) * dup.lastPitch + (x - dup.ox) * 4]; return (q[2] > 150 && q[1] < 110) || (q[0] > 150 && q[2] < 110); };
+            int cx = (fb.left + fb.right) / 2, cy = (fb.top + fb.bottom) / 2, top = -1, left = -1;
+            for (int yy = fb.top - 20; yy < cy; yy++) if (isC(cx, yy)) { top = yy - fb.top; break; }
+            for (int xx = fb.left - 20; xx < cx; xx++) if (isC(xx, cy)) { left = xx - fb.left; break; }
+            wprintf(L"        content starts at +%d,+%d from frame\n", left, top);
+        }
+    };
+    measure(L"rest");
+    SetPropW(fg, L"dwmx.testdrag", (HANDLE)1);
+    RECT r; GetWindowRect(fg, &r);
+    for (int i = 1; i <= 60; i++) {
+        SetWindowPos(fg, nullptr, r.left + i * 3, r.top + (i < 30 ? i : 60 - i), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        pump(16);
+        if (i % 15 == 0) measure(L"drag");
+    }
+    pump(300); measure(L"hold");
+    RemovePropW(fg, L"dwmx.testdrag");
+    SetWindowPos(fg, nullptr, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    for (int i = 0; i < 6; i++) { pump(250); measure(L"settle"); }
+    DestroyWindow(fg); DestroyWindow(bg);
+    return 0;
+}
+
 static int AnimShot() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     Dup dup;
@@ -273,6 +350,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc > 1 && wcscmp(argv[1], L"animshot") == 0) return AnimShot();
     if (argc > 1 && wcscmp(argv[1], L"drag") == 0) return Drag();
     if (argc > 1 && wcscmp(argv[1], L"shadow") == 0) return ShadowProbe();
+    if (argc > 1 && wcscmp(argv[1], L"wobble") == 0) return WobbleShot();
     if (argc > 1 && wcscmp(argv[1], L"edge") == 0) {   // dwmxtest edge <class>: shadow profile right of an existing window
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         HWND h = FindWindowW(argc > 2 ? argv[2] : L"CabinetWClass", nullptr);
