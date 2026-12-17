@@ -390,6 +390,7 @@ DWORD WINAPI Worker(void*) {
             wchar_t bv[32]; GetPrivateProfileStringW(L"blur", L"kawase", L"on", bv, 32, ini);
             bc.enabled = _wcsicmp(bv, L"off") != 0 && _wcsicmp(bv, L"0") != 0;
             bc.log = GetPrivateProfileIntW(L"blur", L"debug", 0, ini) != 0;
+            bc.logAll = GetPrivateProfileIntW(L"blur", L"debug", 0, ini) >= 2;
             GetPrivateProfileStringW(L"blur", L"strength", L"1", bv, 32, ini); bc.strength = (float)_wtof(bv);
             BlurSetConfig(bc);
             ReleaseSRWLockExclusive(&g_stateLock);

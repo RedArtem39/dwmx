@@ -8,6 +8,7 @@ using BlurHook = bool (*)(void* target, void* detour, void** original, const wch
 struct BlurConfig {
     bool enabled = true;
     bool log = false;
+    bool logAll = false;     // debug = 2: log every graph run, not one per 2 s
     float strength = 1.0f;   // multiplies the requested blur radius
 };
 

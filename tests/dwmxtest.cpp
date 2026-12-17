@@ -387,10 +387,64 @@ static int Behind(const wchar_t* cls) {
     wchar_t dir[MAX_PATH]{}, file[MAX_PATH];
     GetEnvironmentVariableW(L"DWMX_DUMP", dir, MAX_PATH);
     swprintf_s(file, L"%s\\behind.bmp", dir);
+    for (DWORD t = GetTickCount(); GetTickCount() - t < 400;) { InvalidateRect(h, nullptr, FALSE); UpdateWindow(h); dup.Frame(0, 0, 0); Sleep(10); }   // the first duplicated frames can be black
     dup.dumpPath = file;
     int n = -1; for (int i = 0; i < 100 && n < 0; i++) { InvalidateRect(h, nullptr, FALSE); UpdateWindow(h); n = dup.Frame(0, 0, 0); }
     wprintf(L"frame %d,%d-%d,%d\n", r.left, r.top, r.right, r.bottom);
     DestroyWindow(h);
+    return 0;
+}
+
+// dwmxtest blurwatch [ms]: an acrylic window over a big checker, its content repainted every 30 ms (like a terminal
+// printing), every composed frame profiled across a checker edge under the glass. Prints how far each frame is
+// from the first: a blur that flips between two looks shows up as two clusters.
+static LRESULT CALLBACK GlassTextProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        FillRect(dc, &ps.rcPaint, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        RECT rc; GetClientRect(h, &rc);
+        SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(220, 220, 220));
+        wchar_t t[64]; swprintf_s(t, L"tick %lu", GetTickCount() / 30);
+        TextOutW(dc, 8, rc.bottom - 24, t, (int)wcslen(t));
+        EndPaint(h, &ps); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static int BlurWatch(int ms) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    WNDCLASSW wc{}; wc.hInstance = GetModuleHandleW(nullptr); wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpfnWndProc = BigCheckerProc; wc.lpszClassName = L"dwmxbigchecker"; RegisterClassW(&wc);
+    wc.lpfnWndProc = GlassTextProc; wc.lpszClassName = L"dwmxblurwatch"; RegisterClassW(&wc);
+    HWND bg = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED, L"dwmxbigchecker", L"", WS_POPUP, 600, 250, 1000, 650, nullptr, nullptr, wc.hInstance, nullptr);
+    SetLayeredWindowAttributes(bg, 0, 255, LWA_ALPHA);
+    HWND fg = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"dwmxblurwatch", L"dwmx blurwatch", WS_OVERLAPPEDWINDOW, 700, 320, 500, 380, nullptr, nullptr, wc.hInstance, nullptr);
+    BOOL dark = TRUE; DwmSetWindowAttribute(fg, 20, &dark, sizeof dark);
+    int sbt = 3; DwmSetWindowAttribute(fg, 38, &sbt, sizeof sbt);
+    MARGINS mg{ -1, -1, -1, -1 }; DwmExtendFrameIntoClientArea(fg, &mg);
+    ShowWindow(bg, SW_SHOWNOACTIVATE); ShowWindow(fg, SW_SHOWNOACTIVATE);
+    DWORD end = GetTickCount() + 1500;
+    while (GetTickCount() < end) { MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(5); }
+    Dup dup; if (!dup.Init()) return 1;
+    RECT fb; DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof fb);
+    // checker edges at bg x = 120*k: profile a row across x = 840 (screen), 60 px each side, middle of the glass
+    int y = (fb.top + fb.bottom) / 2, x0 = 600 + 240 - 60;
+    std::vector<int> ref; int frames = 0, hist[8]{}; DWORD t0 = GetTickCount(), lastPaint = 0;
+    std::vector<int> series;
+    while (GetTickCount() - t0 < (DWORD)ms) {
+        MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        if (GetTickCount() - lastPaint > 30) { InvalidateRect(fg, nullptr, FALSE); lastPaint = GetTickCount(); }
+        if (dup.Frame(0, 0, 0) < 0) continue;
+        std::vector<int> p; for (int x = x0; x < x0 + 120; x += 2) p.push_back(dup.Luma(x - dup.ox, y - dup.oy));
+        if (GetTickCount() - t0 < 300) continue;
+        if (ref.empty()) { ref = p; wprintf(L"profile:"); for (size_t i = 0; i < p.size(); i += 6) wprintf(L" %d", p[i]); wprintf(L"\n"); }
+        int d = 0; for (size_t i = 0; i < p.size(); i++) d = max(d, abs(p[i] - ref[i]));
+        static bool shown; if (d >= 8 && !shown) { shown = true; wprintf(L"other:  "); for (size_t i = 0; i < p.size(); i += 6) wprintf(L" %d", p[i]); wprintf(L"\n"); }
+        hist[min(7, d / 4)]++; frames++; series.push_back(d);
+    }
+    wprintf(L"%d frames; max diff from first frame: 0-3:%d 4-7:%d 8-11:%d 12-15:%d 16-19:%d 20-23:%d 24-27:%d 28+:%d\n", frames, hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7]);
+    int flips = 0; for (size_t i = 1; i < series.size(); i++) flips += (series[i] >= 8) != (series[i - 1] >= 8);
+    wprintf(L"flips: %d\n", flips);
+    DestroyWindow(fg); DestroyWindow(bg);
     return 0;
 }
 
@@ -440,6 +494,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc > 1 && wcscmp(argv[1], L"shadow") == 0) return ShadowProbe();
     if (argc > 1 && wcscmp(argv[1], L"wobble") == 0) return WobbleShot();
     if (argc > 2 && wcscmp(argv[1], L"behind") == 0) return Behind(argv[2]);
+    if (argc > 1 && wcscmp(argv[1], L"blurwatch") == 0) return BlurWatch(argc > 2 ? _wtoi(argv[2]) : 5000);
     if (argc > 1 && wcscmp(argv[1], L"edge") == 0) {   // dwmxtest edge <class>: shadow profile right of an existing window
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         HWND h = FindWindowW(argc > 2 ? argv[2] : L"CabinetWClass", nullptr);

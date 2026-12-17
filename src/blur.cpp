@@ -22,6 +22,7 @@ struct Syms {
     void* Render;            // CExternalEffectGraph::Render(graph, CDrawingContext*, src, dst)
     void* BlurVtbl;          // CBlurRenderingGraph::`vftable'
     void* FlushD2D;          // CDrawingContext::FlushD2D(ctx): executes pending batched draws
+    void* GetSize;           // CDrawListBitmap::GetSize(bitmap, UINT[2]): its texture size
 } S;
 
 using Render_t = HRESULT(__fastcall*)(void* graph, void* dctx, void* src, void* dst);
@@ -164,20 +165,20 @@ Level* GetLevel(size_t i, UINT w, UINT h, DXGI_FORMAT fmt) {
     return &l;
 }
 
-struct Region { float w, h; };   // used area at the top-left of a texture, in pixels
+struct Rc { float x, y, w, h; };   // in pixels
 
-// One pass: sample `srv` (texture sw x sh, used region sr) into viewport (0,0,dw,dh) of `rtv`.
-void Pass(ID3D11DeviceContext* c, ID3D11PixelShader* ps, ID3D11ShaderResourceView* srv, UINT sw, UINT sh, Region sr, ID3D11RenderTargetView* rtv, float dw, float dh, float offset) {
+// One pass: the part `map` of `srv` (texture sw x sh) is drawn over viewport `vp` of `rtv`; samples stay inside `valid`.
+void Pass(ID3D11DeviceContext* c, ID3D11PixelShader* ps, ID3D11ShaderResourceView* srv, UINT sw, UINT sh, Rc map, Rc valid, ID3D11RenderTargetView* rtv, Rc v, float offset) {
     D3D11_MAPPED_SUBRESOURCE m;
     if (SUCCEEDED(c->Map(K.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
         float* f = (float*)m.pData;
         float tx = 1.f / sw, ty = 1.f / sh;
         f[0] = tx; f[1] = ty; f[2] = offset; f[3] = 0;
-        f[4] = tx * 0.5f; f[5] = ty * 0.5f; f[6] = sr.w * tx - tx * 0.5f; f[7] = sr.h * ty - ty * 0.5f;
-        f[8] = 0; f[9] = 0; f[10] = sr.w * tx; f[11] = sr.h * ty;
+        f[4] = (valid.x + 0.5f) * tx; f[5] = (valid.y + 0.5f) * ty; f[6] = (valid.x + valid.w - 0.5f) * tx; f[7] = (valid.y + valid.h - 0.5f) * ty;
+        f[8] = map.x * tx; f[9] = map.y * ty; f[10] = map.w * tx; f[11] = map.h * ty;
         c->Unmap(K.cb, 0);
     }
-    D3D11_VIEWPORT vp{ 0, 0, dw, dh, 0, 1 };
+    D3D11_VIEWPORT vp{ v.x, v.y, v.w, v.h, 0, 1 };
     c->RSSetViewports(1, &vp);
     c->OMSetRenderTargets(1, &rtv, nullptr);
     c->PSSetShader(ps, nullptr, 0);
@@ -197,8 +198,8 @@ DXGI_FORMAT Typed(DXGI_FORMAT f) {
     }
 }
 
-// Whole `src` texture -> region (0,0,ow,oh) of `out`, blur reach ~ `sigma` source pixels.
-bool RunKawase(ID3D11DeviceContext* c, ID3D11ShaderResourceView* src, Region sreg, ID3D11RenderTargetView* out, float ow, float oh, float sigma, int* itersOut, float* offsetOut) {
+// Source area `sr` of `src` -> area `dr` of `out` (an `outW` x `outH` texture), blur reach ~ `sigma` source pixels.
+bool RunKawase(ID3D11DeviceContext* c, ID3D11ShaderResourceView* src, Rc sr, ID3D11RenderTargetView* out, UINT outW, UINT outH, Rc dr, float sigma, int* itersOut, float* offsetOut) {
     ID3D11Resource* r = nullptr; src->GetResource(&r);
     ID3D11Texture2D* st = nullptr;
     if (!r || FAILED(r->QueryInterface(&st))) { if (r) r->Release(); return false; }
@@ -209,7 +210,7 @@ bool RunKawase(ID3D11DeviceContext* c, ID3D11ShaderResourceView* src, Region sre
     if (!ok) return false;
     // Each level doubles the reach; the offset fine-tunes between levels.
     int n = 1; while (n < 8 && (1 << (n + 1)) * 1.25f < sigma) n++;
-    while (n > 1 && (sreg.w / (1 << n) < 2 || sreg.h / (1 << n) < 2)) n--;
+    while (n > 1 && (sr.w / (1 << n) < 2 || sr.h / (1 << n) < 2)) n--;
     float offset = sigma / ((1 << n) * 1.25f);
     offset = offset < 1 ? 1 : offset > 3 ? 3 : offset;
     *itersOut = n; *offsetOut = offset;
@@ -224,23 +225,30 @@ bool RunKawase(ID3D11DeviceContext* c, ID3D11ShaderResourceView* src, Region sre
     c->VSSetConstantBuffers(0, 1, &K.cb);
     c->PSSetConstantBuffers(0, 1, &K.cb);
     c->PSSetSamplers(0, 1, &K.smp);
-    ID3D11ShaderResourceView* cur = src; UINT cw = sd.Width, ch = sd.Height; Region cr = sreg;
-    std::vector<Region> regs; std::vector<Level*> lv;
+    ID3D11ShaderResourceView* cur = src; UINT cw = sd.Width, ch = sd.Height; Rc cr = sr;   // current texture + its content
+    std::vector<Rc> regs; std::vector<Level*> lv;
     for (int i = 0; i < n && ok; i++) {
-        Region nr{ max(1.f, ceilf(cr.w * 0.5f)), max(1.f, ceilf(cr.h * 0.5f)) };
+        Rc nr{ 0, 0, max(1.f, ceilf(cr.w * 0.5f)), max(1.f, ceilf(cr.h * 0.5f)) };
         Level* l = GetLevel(i, (UINT)nr.w, (UINT)nr.h, fmt);
         if (!l) { ok = false; break; }
-        Pass(c, K.down, cur, cw, ch, cr, l->rtv, nr.w, nr.h, offset);
+        Pass(c, K.down, cur, cw, ch, cr, cr, l->rtv, nr, offset);
         cur = l->srv; cw = l->w; ch = l->h; cr = nr;
         regs.push_back(nr); lv.push_back(l);
     }
     // Back up while the current level is still smaller than the output, then straight into the output.
     for (int i = (int)lv.size() - 2; i >= 0 && ok; i--) {
-        if (cr.w >= ow && cr.h >= oh) break;
-        Pass(c, K.up, cur, cw, ch, cr, lv[i]->rtv, regs[i].w, regs[i].h, offset);
+        if (cr.w >= dr.w && cr.h >= dr.h) break;
+        Pass(c, K.up, cur, cw, ch, cr, cr, lv[i]->rtv, regs[i], offset);
         cur = lv[i]->srv; cw = lv[i]->w; ch = lv[i]->h; cr = regs[i];
     }
-    if (ok) Pass(c, K.up, cur, cw, ch, cr, out, ow, oh, offset);
+    if (ok) {
+        // Cover the output area plus a pixel of margin (the area has fractional edges), mapping the same content.
+        float x0 = max(0.f, floorf(dr.x) - 1), y0 = max(0.f, floorf(dr.y) - 1);
+        float x1 = min((float)outW, ceilf(dr.x + dr.w) + 1), y1 = min((float)outH, ceilf(dr.y + dr.h) + 1);
+        float kx = cr.w / dr.w, ky = cr.h / dr.h;
+        Rc map{ cr.x + (x0 - dr.x) * kx, cr.y + (y0 - dr.y) * ky, (x1 - x0) * kx, (y1 - y0) * ky };
+        Pass(c, K.up, cur, cw, ch, map, cr, out, Rc{ x0, y0, x1 - x0, y1 - y0 }, offset);
+    }
     c->ClearState();
     c1->SwapDeviceContextState(prev, nullptr);
     if (prev) prev->Release();
@@ -249,48 +257,38 @@ bool RunKawase(ID3D11DeviceContext* c, ID3D11ShaderResourceView* src, Region sre
 }
 
 // ---------- recording the graph ----------
+struct DrawRec {
+    ID3D11ShaderResourceView* srv = nullptr; ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11Resource* in = nullptr; ID3D11Resource* out = nullptr;   // identity only (not held)
+    UINT iw = 0, ih = 0, ow = 0, oh = 0;
+};
 struct GraphRun {
+    std::vector<DrawRec> draws;   // everything drawn on this thread during Render: may include the backdrop itself
     ID3D11DeviceContext* ctx = nullptr;
-    ID3D11ShaderResourceView* src = nullptr;   // input of the first draw
-    ID3D11RenderTargetView* out = nullptr;     // target of the last draw
-    UINT srcW = 0, srcH = 0, outW = 0, outH = 0;
-    float regW = 0, regH = 0;                  // used region of the last target
-    float prescale = 1;
-    int draws = 0;
     bool log = false;
+    ~GraphRun() { for (auto& d : draws) { SafeRelease(d.srv); SafeRelease(d.rtv); } }
 };
 thread_local GraphRun* t_run;
 
-void TexSize(ID3D11View* v, UINT* w, UINT* h) {
-    *w = *h = 0; if (!v) return;
+void TexSize(ID3D11View* v, UINT* w, UINT* h, ID3D11Resource** res) {
+    *w = *h = 0; *res = nullptr; if (!v) return;
     ID3D11Resource* r = nullptr; v->GetResource(&r);
     ID3D11Texture2D* t = nullptr;
     if (r && SUCCEEDED(r->QueryInterface(&t))) { D3D11_TEXTURE2D_DESC d; t->GetDesc(&d); *w = d.Width; *h = d.Height; t->Release(); }
+    *res = r;
     if (r) r->Release();
 }
 
 void Record(ID3D11DeviceContext* c) {
     GraphRun* g = t_run;
-    if (!g) return;
-    ID3D11ShaderResourceView* srv = nullptr; c->PSGetShaderResources(0, 1, &srv);
-    ID3D11RenderTargetView* rtv = nullptr; c->OMGetRenderTargets(1, &rtv, nullptr);
-    UINT iw, ih, ow, oh; TexSize(srv, &iw, &ih); TexSize(rtv, &ow, &oh);
-    if (g->log) {
-        D3D11_VIEWPORT vp{}; UINT nvp = 1; c->RSGetViewports(&nvp, &vp);
-        Log(L"    draw #%d in %ux%u -> out %ux%u vp %.0fx%.0f", g->draws + 1, iw, ih, ow, oh, vp.Width, vp.Height);
-    }
-    if (g->draws == 0) {
-        g->ctx = c; g->src = srv; srv = nullptr; g->srcW = iw; g->srcH = ih;
-        g->regW = iw * g->prescale; g->regH = ih * g->prescale;   // the first draw applies the prescale
-    } else {
-        if (ow * 2 <= iw + 2) g->regW *= 0.5f;                     // later draws halve a dimension or keep it
-        if (oh * 2 <= ih + 2) g->regH *= 0.5f;
-    }
-    SafeRelease(g->out);
-    g->out = rtv; rtv = nullptr;
-    g->outW = ow; g->outH = oh;
-    g->draws++;
-    if (srv) srv->Release();
+    if (!g || g->draws.size() > 256) return;
+    DrawRec d;
+    c->PSGetShaderResources(0, 1, &d.srv);
+    c->OMGetRenderTargets(1, &d.rtv, nullptr);
+    TexSize(d.srv, &d.iw, &d.ih, &d.in); TexSize(d.rtv, &d.ow, &d.oh, &d.out);
+    if (g->log) Log(L"    draw #%zu in %ux%u -> out %ux%u", g->draws.size() + 1, d.iw, d.ih, d.ow, d.oh);
+    g->ctx = c;
+    g->draws.push_back(d);
 }
 
 void STDMETHODCALLTYPE Hk_Draw(ID3D11DeviceContext* c, UINT n, UINT s) { if (t_run) Record(c); o_Draw(c, n, s); }
@@ -305,18 +303,55 @@ void* Sym(HMODULE m, const wchar_t* sect, const wchar_t* ini, const wchar_t* nam
     return (char*)m + wcstoull(buf, nullptr, 16);
 }
 
-HRESULT __fastcall Hk_Render(void* graph, void* dctx, void* src, void* dst) {
-    if (!g_on || *(void**)graph != S.BlurVtbl) return o_Render(graph, dctx, src, dst);
-    BlurConfig c = Cfg();
-    if (!c.enabled) return o_Render(graph, dctx, src, dst);
-    GraphRun run;
-    float sigma = 0;
+struct Stats { LONG other, blur, ok, failed, noDraws, noSrc, noOut, smallReg, badHr; };
+Stats g_st;
+DWORD g_stLast;
+void StatsTick() {
+    if (!Cfg().log || GetTickCount() - g_stLast < 1000) return;
+    g_stLast = GetTickCount();
+    Stats s = g_st; g_st = {};
+    Log(L"blur stats/s: other graphs %ld, blur %ld: kawase ok %ld, failed %ld, skipped: no draws %ld, no src %ld, no out %ld, small region %ld, render hr %ld",
+        s.other, s.blur, s.ok, s.failed, s.noDraws, s.noSrc, s.noOut, s.smallReg, s.badHr);
+}
+
+using GetSize_t = void*(__fastcall*)(void* bitmap, UINT* size);
+
+// Content rects of DWM's src/dst bitmaps (+0x54, what ExecuteBlur maps between) and the src texture size.
+bool ReadRects(void* src, void* dst, Rc* sr, Rc* dr, UINT* srcSize) {
+    __try {
+        float* s4 = (float*)((char*)src + 0x54); float* d4 = (float*)((char*)dst + 0x54);
+        *sr = { s4[0], s4[1], s4[2] - s4[0], s4[3] - s4[1] }; *dr = { d4[0], d4[1], d4[2] - d4[0], d4[3] - d4[1] };
+        if (S.GetSize) ((GetSize_t)S.GetSize)(src, srcSize);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return sr->w >= 1 && sr->h >= 1 && sr->x >= 0 && sr->y >= 0 && dr->w >= 1 && dr->h >= 1 && dr->x >= 0 && dr->y >= 0;
+}
+
+// The graph's sigma (+0x620, prescaled) and prescale (+0x630).
+bool ReadGraph(void* graph, float* sigma, float* prescale) {
     __try {
         float* gp = (float*)((char*)graph + 0x620);
-        sigma = gp[0];
-        run.prescale = gp[4] > 0 && gp[4] <= 1 ? gp[4] : 1;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { return o_Render(graph, dctx, src, dst); }
-    run.log = c.log && GetTickCount() - g_lastLog > 2000;
+        *sigma = gp[0];
+        *prescale = gp[4] > 0 && gp[4] <= 1 ? gp[4] : 1;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+bool SafeKawase(ID3D11DeviceContext* c, ID3D11ShaderResourceView* src, Rc sr, ID3D11RenderTargetView* out, UINT ow, UINT oh, Rc dr, float sigma, int* iters, float* offset) {
+    __try { return RunKawase(c, src, sr, out, ow, oh, dr, sigma, iters, offset); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { Log(L"blur: kawase faulted; disabled"); g_on = false; return false; }
+}
+
+HRESULT __fastcall Hk_Render(void* graph, void* dctx, void* src, void* dst) {
+    if (g_on) StatsTick();
+    if (g_on && *(void**)graph != S.BlurVtbl) g_st.other++;
+    if (!g_on || *(void**)graph != S.BlurVtbl) return o_Render(graph, dctx, src, dst);
+    g_st.blur++;
+    BlurConfig c = Cfg();
+    if (!c.enabled) return o_Render(graph, dctx, src, dst);
+    float sigma = 0, prescale = 1;
+    if (!ReadGraph(graph, &sigma, &prescale)) return o_Render(graph, dctx, src, dst);
+    GraphRun run;
+    run.log = c.log && (c.logAll || GetTickCount() - g_lastLog > 2000);
     if (run.log) g_lastLog = GetTickCount();
     // Everything drawn before the graph must already be on the context, so the graph's draws are what we see.
     ((Flush_t)S.FlushD2D)(dctx);
@@ -324,17 +359,35 @@ HRESULT __fastcall Hk_Render(void* graph, void* dctx, void* src, void* dst) {
     HRESULT hr = o_Render(graph, dctx, src, dst);
     ((Flush_t)S.FlushD2D)(dctx);
     t_run = nullptr;
-    if (SUCCEEDED(hr) && run.draws > 0 && run.src && run.out && run.regW >= 1 && run.regH >= 1) {
-        float fullSigma = sigma / run.prescale * c.strength;
+    // The blur is the chain of draws at the end, each reading what the one before wrote; anything earlier is
+    // DWM rendering the backdrop itself into the source.
+    // The source is the texture of DWM's src bitmap: walk the chain back to the draw that reads a texture of its size.
+    Rc sr{}, dr{};
+    UINT srcSize[2]{};
+    bool rects = ReadRects(src, dst, &sr, &dr, srcSize);
+    int last = (int)run.draws.size() - 1, first = last;
+    auto isSource = [&](int i) { return srcSize[0] && run.draws[i].iw == srcSize[0] && run.draws[i].ih == srcSize[1]; };
+    while (first > 0 && !isSource(first) && run.draws[first].in && run.draws[first].in == run.draws[first - 1].out) first--;
+    if (last >= 0 && srcSize[0] && !isSource(first)) rects = false;   // could not find the source: leave DWM's blur
+    if (rects && last >= 0) {
+        const DrawRec& a = run.draws[first]; const DrawRec& b = run.draws[last];
+        rects = sr.x + sr.w <= a.iw + 0.5f && sr.y + sr.h <= a.ih + 0.5f && dr.x + dr.w <= b.ow + 0.5f && dr.y + dr.h <= b.oh + 0.5f;
+    }
+    if (FAILED(hr)) g_st.badHr++;
+    else if (last < 0) g_st.noDraws++;
+    else if (!run.draws[first].srv) g_st.noSrc++;
+    else if (!run.draws[last].rtv) g_st.noOut++;
+    else if (!rects) g_st.smallReg++;
+    else {
+        const DrawRec& a = run.draws[first]; const DrawRec& b = run.draws[last];
+        float fullSigma = sigma / prescale * c.strength;
         int iters = 0; float offset = 0;
         bool ok = false;
-        __try { ok = RunKawase(run.ctx, run.src, Region{ (float)run.srcW, (float)run.srcH }, run.out, run.regW, run.regH, fullSigma, &iters, &offset); }
-        __except (EXCEPTION_EXECUTE_HANDLER) { Log(L"blur: kawase faulted; disabled"); g_on = false; }
-        if (run.log) Log(L"blur graph: %d draws, src %ux%u, sigma %.1f -> kawase %s (%d levels, offset %.2f) into %.1fx%.1f of %ux%u",
-                         run.draws, run.srcW, run.srcH, fullSigma, ok ? L"ok" : L"FAILED", iters, offset, run.regW, run.regH, run.outW, run.outH);
+        ok = SafeKawase(run.ctx, a.srv, sr, b.rtv, b.ow, b.oh, dr, fullSigma, &iters, &offset);
+        if (ok) g_st.ok++; else g_st.failed++;
+        if (run.log) Log(L"blur graph: draws %d..%d of %zu, src %ux%u area %.1f,%.1f %.1fx%.1f, sigma %.1f -> kawase %s (%d levels, offset %.2f) into %.1f,%.1f %.1fx%.1f of %ux%u",
+                         first + 1, last + 1, run.draws.size(), a.iw, a.ih, sr.x, sr.y, sr.w, sr.h, fullSigma, ok ? L"ok" : L"FAILED", iters, offset, dr.x, dr.y, dr.w, dr.h, b.ow, b.oh);
     }
-    SafeRelease(run.src);
-    SafeRelease(run.out);
     return hr;
 }
 
@@ -349,6 +402,7 @@ bool BlurStart(const wchar_t* ini, BlurHook hook) {
     S.Render = Sym(core, sect, ini, L"CExternalEffectGraph::Render");
     S.BlurVtbl = Sym(core, sect, ini, L"CBlurRenderingGraph::`vftable'");
     S.FlushD2D = Sym(core, sect, ini, L"CDrawingContext::FlushD2D");
+    S.GetSize = Sym(core, sect, ini, L"CDrawListBitmap::GetSize");   // optional: without it the chain rule alone picks the source
     if (!S.Render || !S.BlurVtbl || !S.FlushD2D) return false;
     // D3D11 draw entry points are shared by every immediate context in the process; t_run filters them.
     {
