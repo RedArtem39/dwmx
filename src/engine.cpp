@@ -533,6 +533,7 @@ bool EngineStart(HMODULE self) {
             Sym(udwm, sect, ini, L"CDrawMesh2DInstruction::Create"),
             Sym(udwm, sect, ini, L"CRenderDataVisual::ClearInstructions"),
             Sym(udwm, sect, ini, L"CBaseObject::Release"),
+            Sym(udwm, sect, ini, L"CTopLevelWindow3D::StopAnimation"),
             S.DesktopManagerInstance, S.DwmInstanceLock };
         if (MH_STATUS st = MH_OK; GenieStart(gs, [](void* t, void* d, void** o, const wchar_t* n) { return Hook(t, d, o, n) && MH_EnableHook(t) == MH_OK; })) Log(L"genie ready");
         else { (void)st; Log(L"genie unavailable"); }

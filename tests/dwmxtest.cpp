@@ -296,7 +296,9 @@ static int WobbleShot() {
     for (int i = 1; i <= 60; i++) {
         int sp = GetEnvironmentVariableW(L"DWMX_WOBBLE_FAST", nullptr, 0) ? 14 : 3;
         int dx = i <= 30 ? i * sp : (60 - i) * sp;
-        if (GetEnvironmentVariableW(L"DWMX_WOBBLE_RESIZE", nullptr, 0)) {   // drag the left edge: offset and size change
+        bool moveFirst = GetEnvironmentVariableW(L"DWMX_WOBBLE_MOVERESIZE", nullptr, 0) && i <= 12;
+        if (moveFirst) { SetWindowPos(fg, nullptr, r.left + i * 6, r.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); pump(16); if (i == 12) { GetWindowRect(fg, &r); if (GetEnvironmentVariableW(L"DWMX_WOBBLE_RELEASE", nullptr, 0)) RemovePropW(fg, L"dwmx.testdrag"); } continue; }
+        if (GetEnvironmentVariableW(L"DWMX_WOBBLE_RESIZE", nullptr, 0) || GetEnvironmentVariableW(L"DWMX_WOBBLE_MOVERESIZE", nullptr, 0)) {   // drag the left edge: offset and size change
             int g = i <= 30 ? i * 3 : (60 - i) * 3;
             SetWindowPos(fg, nullptr, r.left - g, r.top, r.right - r.left + g, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
             RedrawWindow(fg, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
@@ -335,6 +337,15 @@ static int WobbleShot() {
                 content += red || blue; bw += grey; total++; sum += (q[0] + q[1] * 2 + q[2]) / 4;
             }
             int c = content * 1000 / total;
+            {   // exact content edges: first coloured pixel scanning down the centre column / right along the middle row
+                auto isC = [&](int x, int y) { const BYTE* q = &dup.last[(y - dup.oy) * dup.lastPitch + (x - dup.ox) * 4]; return (q[2] > 150 && q[1] < 110) || (q[0] > 150 && q[2] < 110); };
+                int cx = (fb.left + fb.right) / 2, cy = (fb.top + fb.bottom) / 2, top = -99, left = -99;
+                for (int yy = fb.top - 20; yy < cy; yy++) if (isC(cx, yy)) { top = yy - fb.top; break; }
+                for (int xx = fb.left - 20; xx < cx; xx++) if (isC(xx, cy)) { left = xx - fb.left; break; }
+                static int pt = -1000, pl = -1000;
+                if (top != pt || left != pl) wprintf(L"  f %4lu ms edge %d,%d\n", GetTickCount() - tRel, left, top);
+                pt = top; pl = left;
+            }
             // Top and left edge of the content (first checker pixel down the middle column / along the middle row).
             int cx = (fb.left + fb.right) / 2, cy = (fb.top + fb.bottom) / 2, topY = -1, leftX = -1;
             auto isC = [&](int x, int y) { const BYTE* q = &dup.last[(y - dup.oy) * dup.lastPitch + (x - dup.ox) * 4]; return (q[2] > 150 && q[1] < 110 && q[0] < 110) || (q[0] > 150 && q[2] < 110); };

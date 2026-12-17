@@ -37,6 +37,7 @@ struct GenieSyms {
     void* DrawMesh2DCreate;
     void* ClearInstructions;
     void* Release;
+    void* StopAnimation;
     void** DesktopManagerInstance;
     CRITICAL_SECTION* DwmLock;
 };
