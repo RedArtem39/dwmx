@@ -1,0 +1,29 @@
+#include "setup_res.h"
+IDI_APP      ICON   "dwmx.ico"
+IDR_DWMX_DLL RCDATA "..\\out\\dwmx.dll"
+IDR_DWMXCTL  RCDATA "..\\out\\dwmxctl.exe"
+IDR_DWMXD    RCDATA "..\\out\\dwmxd.exe"
+IDR_DBGHELP  RCDATA "..\\out\\dbghelp.dll"
+IDR_SYMSRV   RCDATA "..\\out\\symsrv.dll"
+
+1 VERSIONINFO
+FILEVERSION 0,9,0,0
+PRODUCTVERSION 0,9,0,0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "041904B0"
+    BEGIN
+      VALUE "FileDescription", "dwmx setup"
+      VALUE "ProductName", "dwmx"
+      VALUE "ProductVersion", "0.9"
+      VALUE "FileVersion", "0.9"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x419, 1200
+  END
+END

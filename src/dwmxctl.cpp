@@ -4,12 +4,15 @@
 //   dwmxctl start     load the engine into dwm.exe
 //   dwmxctl stop      unload it (stock DWM look comes back)
 //   dwmxctl status
+//   dwmxctl watch     autostart agent (built windowless as dwmxd.exe): loads the engine into every new dwm.exe of
+//                     this session, refreshes symbols after Windows updates, backs off if DWM keeps crashing
 #include <windows.h>
 #include <tlhelp32.h>
 #include <dbghelp.h>
 #include <aclapi.h>
 #include <sddl.h>
 #include <cstdio>
+#include <cstdarg>
 #include <string>
 #include <vector>
 #include <ctime>
@@ -175,6 +178,18 @@ static bool GrantSid(const std::wstring& path, const wchar_t* sidStr, DWORD acce
 }
 
 // Window Manager group (DWM-n virtual accounts): read+execute, plus write for engine.log.
+// Data dir: only admins/SYSTEM may write (dwm.exe loads code from here); users read; DWM writes its log.
+static bool LockDown(const std::wstring& dir) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1301bf;;;S-1-5-90-0)", SDDL_REVISION_1, &sd, nullptr)) return false;
+    BOOL present = FALSE, def = FALSE; PACL acl = nullptr;
+    GetSecurityDescriptorDacl(sd, &present, &acl, &def);
+    bool ok = SetNamedSecurityInfoW((LPWSTR)dir.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, acl, nullptr) == ERROR_SUCCESS;
+    LocalFree(sd);
+    return ok;
+}
+
 static bool GrantDwm(const std::wstring& path) {
     return GrantSid(path, L"S-1-5-90-0", FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | FILE_GENERIC_WRITE, SUB_CONTAINERS_AND_OBJECTS_INHERIT);
 }
@@ -194,7 +209,7 @@ static const char kDefaultIni[] =
 static int Install() {
     std::wstring dir = DataDir();
     CreateDirectoryW(dir.c_str(), nullptr);
-    if (!GrantDwm(dir)) wprintf(L"warning: could not grant the Window Manager group access to %s\n", dir.c_str());
+    if (!LockDown(dir) && !GrantDwm(dir)) wprintf(L"warning: could not set access rights on %s\n", dir.c_str());
     std::wstring src = SelfDir() + L"\\dwmx.dll", dst = dir + L"\\dwmx.dll";
     if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
         // In use by dwm.exe: move the old one aside, it is deleted on next reboot.
@@ -269,6 +284,86 @@ static int Status() {
     return 0;
 }
 
+// ---- watch (autostart) ----
+static std::wstring ModuleSection(const wchar_t* dll) {
+    wchar_t sysdir[MAX_PATH]; GetSystemDirectoryW(sysdir, MAX_PATH);
+    std::wstring path = std::wstring(sysdir) + L"\\" + dll;
+    HMODULE m = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    if (!m) return L"";
+    auto nt = (IMAGE_NT_HEADERS*)((char*)m + ((IMAGE_DOS_HEADER*)m)->e_lfanew);
+    wchar_t sect[64], low[32];
+    wcscpy_s(low, dll); _wcslwr_s(low);
+    swprintf(sect, 64, L"%s-%08X-%08X", low, nt->FileHeader.TimeDateStamp, nt->OptionalHeader.SizeOfImage);
+    FreeLibrary(m);
+    return sect;
+}
+
+static bool SymbolsCurrent() {
+    std::wstring ini = DataDir() + L"\\symbols.ini";
+    for (const wchar_t* dll : { L"uDWM.dll", L"dwmcore.dll" }) {
+        wchar_t buf[64];
+        std::wstring sect = ModuleSection(dll);
+        if (sect.empty() || !GetPrivateProfileStringW(sect.c_str(), nullptr, L"", buf, 64, ini.c_str())) return false;
+    }
+    return true;
+}
+
+static void WatchLog(const wchar_t* fmt, ...) {
+    std::wstring path = DataDir() + L"\\watch.log";
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"a, ccs=UTF-8") || !f) return;
+    SYSTEMTIME t; GetLocalTime(&t);
+    fwprintf(f, L"%04d-%02d-%02d %02d:%02d:%02d  ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    va_list a; va_start(a, fmt); vfwprintf(f, fmt, a); va_end(a);
+    fwprintf(f, L"\n");
+    fclose(f);
+}
+
+// A uDWM build where loading the engine crashed DWM twice is skipped until the next Windows update or reinstall.
+static std::wstring StatePath() { return DataDir() + L"\\watch.ini"; }
+
+static int Watch() {
+    HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\dwmx-watch");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    (void)single;
+    DWORD lastPid = 0, loadedPid = 0, triedPid = 0;
+    ULONGLONG pidSeen = 0, loadedAt = 0, symRetry = 0;
+    bool debug = EnableDebugPrivilege();   // needed to see dwm.exe's session at all
+    WatchLog(L"watch started%s", debug ? L"" : L" (no debug privilege: not elevated?)");
+    int noDwm = 0;
+    for (;; Sleep(2000)) {
+        DWORD pid = DwmPid();
+        if (!pid) { if (++noDwm == 15) WatchLog(L"no dwm.exe found in this session"); continue; }
+        noDwm = 0;
+        ULONGLONG now = GetTickCount64();
+        std::wstring build = ModuleSection(L"uDWM.dll");
+        if (pid != lastPid) {
+            if (lastPid && loadedPid == lastPid && now - loadedAt < 60000) {
+                int crashes = GetPrivateProfileIntW(build.c_str(), L"crashes", 0, StatePath().c_str()) + 1;
+                WritePrivateProfileStringW(build.c_str(), L"crashes", std::to_wstring(crashes).c_str(), StatePath().c_str());
+                WatchLog(L"dwm.exe restarted %llu s after loading the engine (%d)", (now - loadedAt) / 1000, crashes);
+            }
+            lastPid = pid; pidSeen = now;
+        }
+        if (pid == triedPid) continue;                 // one load per dwm.exe: "dwmxctl stop" stays stopped
+        if (now - pidSeen < 5000) continue;            // let a fresh DWM settle first
+        if (GetPrivateProfileIntW(build.c_str(), L"crashes", 0, StatePath().c_str()) >= 2) {
+            WatchLog(L"not loading: DWM crashed twice with this Windows build (%s)", build.c_str());
+            triedPid = pid; continue;
+        }
+        if (EngineAlive()) { triedPid = pid; continue; }
+        if (!SymbolsCurrent()) {
+            if (now < symRetry) continue;
+            WatchLog(L"downloading symbols for %s", build.c_str());
+            Symbols();
+            if (!SymbolsCurrent()) { WatchLog(L"symbols not available yet, retrying in a minute"); symRetry = now + 60000; continue; }
+        }
+        triedPid = pid;
+        if (Start() == 0) { loadedPid = pid; loadedAt = GetTickCount64(); WatchLog(L"loaded into dwm.exe %lu", pid); }
+        else WatchLog(L"could not load into dwm.exe %lu", pid);
+    }
+}
+
 int wmain(int argc, wchar_t** argv) {
     std::wstring cmd = argc > 1 ? argv[1] : L"";
     if (cmd == L"install") return Install();
@@ -276,6 +371,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"start") return Start();
     if (cmd == L"stop") return Stop();
     if (cmd == L"status") return Status();
-    wprintf(L"usage: dwmxctl install | symbols | start | stop | status\n");
+    if (cmd == L"watch") return Watch();
+    wprintf(L"usage: dwmxctl install | symbols | start | stop | status | watch\n");
     return 2;
 }
