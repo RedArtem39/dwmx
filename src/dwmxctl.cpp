@@ -231,7 +231,9 @@ static int Install() {
 }
 
 // ---- start / stop ----
-static int Start() {
+// from: the dll to load (default: the installed %ProgramData%\dwmx\dwmx.dll). A dev build is loaded this way without
+// replacing the installed one, so the next boot (dwmxd watch) is back on the installed engine whatever happens.
+static int Start(const std::wstring& from = L"") {
     EnableDebugPrivilege();
     DWORD pid = DwmPid();
     if (!pid) { wprintf(L"dwm.exe not found\n"); return 1; }
@@ -241,7 +243,8 @@ static int Start() {
     std::wstring bin = DataDir() + L"\\bin";
     CreateDirectoryW(bin.c_str(), nullptr);
     std::wstring dll = bin + L"\\dwmx-" + std::to_wstring(time(nullptr)) + L".dll";
-    if (!CopyFileW((DataDir() + L"\\dwmx.dll").c_str(), dll.c_str(), FALSE)) { wprintf(L"copy to %s: %lu\n", dll.c_str(), GetLastError()); return 1; }
+    std::wstring src = from.empty() ? DataDir() + L"\\dwmx.dll" : from;
+    if (!CopyFileW(src.c_str(), dll.c_str(), FALSE)) { wprintf(L"copy to %s: %lu\n", dll.c_str(), GetLastError()); return 1; }
     SIZE_T bytes = (dll.size() + 1) * sizeof(wchar_t);
     void* mem = VirtualAllocEx(p, nullptr, bytes, MEM_COMMIT, PAGE_READWRITE);
     WriteProcessMemory(p, mem, dll.c_str(), bytes, nullptr);
@@ -368,7 +371,7 @@ int wmain(int argc, wchar_t** argv) {
     std::wstring cmd = argc > 1 ? argv[1] : L"";
     if (cmd == L"install") return Install();
     if (cmd == L"symbols") return Symbols();
-    if (cmd == L"start") return Start();
+    if (cmd == L"start") return Start(argc > 2 ? argv[2] : L"");
     if (cmd == L"stop") return Stop();
     if (cmd == L"status") return Status();
     if (cmd == L"watch") return Watch();
