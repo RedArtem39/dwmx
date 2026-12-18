@@ -88,6 +88,10 @@ struct Wobble {
     bool real = false;             // window with blur: the real window is shown and transformed, the image is not
     char* tlw = nullptr;           // its CTopLevelWindow, once shown
     void* matrix = nullptr;        // CMatrixTransformProxy* on it
+    bool live = false;             // window with blur, jelly: keep the backdrop inside the image live (KeepLive)
+    char* ghost = nullptr;         // CTopLevelWindow kept in the desktop tree at GHOST opacity
+    void* image = nullptr;         // our references: the image being drawn and the visual it shows
+    void* root = nullptr;
     int pin = -1;                  // the grabbed control point, kept under the cursor
     float liftX = 0, liftY = 0;    // DWM's move-storyboard translation baked into the matrix          // CVI texel (0,0) relative to DWM's matrix origin, from DWM's own window rect
 };
@@ -110,6 +114,9 @@ struct Warp {
 };
 std::unordered_map<void*, Warp> g_warps;      // CTopLevelWindow3D* -> state (DWM UI thread only)
 std::unordered_map<void*, RectF> g_cviRects;  // CCachedVisualImageProxy* -> image rect
+struct CviSource { void* root; ULONGLONG at; };
+std::unordered_map<void*, CviSource> g_cviRoots;   // CCachedVisualImageProxy* -> the visual it shows (no reference)
+constexpr double GHOST = 0.004;               // below one 8-bit step: drawn by dwmcore, invisible on screen
 std::vector<P3> g_pos;
 std::vector<P2> g_uv;
 std::vector<UINT> g_idx;
@@ -340,7 +347,32 @@ void PushReal(void* t3d, Warp& w, float fade) {
     ((MatrixUpdate_t)S.MatrixTransformUpdate)(b.matrix, m);
 }
 
+// Live blur inside the jelly. The image gets the backdrop the window has on the desktop (blur.cpp, JellyBackdrop), but
+// DWM hides the real window for the move animation, so dwmcore stops refreshing that backdrop, and it draws the image
+// only once. So: undo the visibility part of the hide, with the window at an opacity nobody can see, and send the image
+// its own parameters again each frame, which marks it for redrawing. uDWM calls on its UI thread only.
+void KeepLive(void* t3d, Warp& w) {
+    char* tlw = TlwOf(t3d);
+    if (!w.drawn || !tlw || !(tlw[0xc8] & 1) || *(int*)(tlw + 0x28) <= 0) return;
+    if (!w.wob.ghost) { w.wob.ghost = tlw; o_SendSetOpacity(tlw, GHOST); }
+    ((Unhide_t)S.VisualUnhide)(tlw);
+    tlw[0xc8] &= ~1;
+}
+
+void RedrawImage(Warp& w) {
+    if (!w.wob.image || !w.wob.root) return;
+    UINT noSize[2]{};
+    HRESULT hr = o_CviUpdate(w.wob.image, &w.cvi, noSize, nullptr, nullptr, w.wob.root, 0);   // as CreateCVIForAnimation does
+    if (FAILED(hr)) { Log(L"wobble image redraw hr=%08X", hr); Rel(w.wob.image); Rel(w.wob.root); }
+}
+
 void EndWarp(void* t3d, Warp& w) {
+    if (w.wob.ghost) {
+        // DWM has shown the real window again by now: same batch, so it appears as the image goes.
+        if (TlwOf(t3d) == w.wob.ghost) o_SendSetOpacity(w.wob.ghost, *(double*)(w.wob.ghost + 0x78));
+        w.wob.ghost = nullptr;
+    }
+    Rel(w.wob.image); Rel(w.wob.root);
     if (w.kind == KIND_WOBBLE && w.wob.registered) { ((GlobalTime_t)S.UnregisterGlobalTime)(t3d); w.wob.registered = false; }
     // We may have sent our own opacity to this visual (genie fade, wobble hand-off); DWM only re-sends when its
     // stored value changes, so put DWM's value back or the next animation of this window would be invisible.
@@ -411,7 +443,8 @@ HRESULT __fastcall Hk_GetAnimationIds(void* unused, int type, int* sb, int* tgt)
             w.wob.anchor = aj * WV + ai;
             w.wob.pin = w.wob.anchor;
             w.wob.real = c.wobblyRealGlass && HasGlass(t3d, w.hwnd);
-            if (c.log) Log(L"wobble %s hwnd=%p", w.wob.real ? L"real window (glass)" : L"mesh", w.hwnd);
+            w.wob.live = !w.wob.real && c.wobblyLiveBlur && HasGlass(t3d, w.hwnd);
+            if (c.log) Log(L"wobble %s hwnd=%p", w.wob.real ? L"real window (glass)" : w.wob.live ? L"mesh, live blur" : L"mesh", w.hwnd);
         }
         g_warps[t3d] = w;
         if (!(c.test & 128)) ((ClearInstructions_t)S.ClearInstructions)(t3d);   // rebuild: our DrawMesh2D replaces the DrawBitmap
@@ -430,6 +463,7 @@ HRESULT __fastcall Hk_EnsureRenderData(void* t3d) {
 
 HRESULT __fastcall Hk_CviUpdate(void* cvi, const RectF* rect, void* a3, void* a4, void* a5, void* a6, int a7) {
     if (rect) g_cviRects[cvi] = *rect;
+    if (g_on) g_cviRoots[cvi] = { a6, GetTickCount64() };
     return o_CviUpdate(cvi, rect, a3, a4, a5, a6, a7);
 }
 
@@ -447,6 +481,15 @@ HRESULT __fastcall Hk_DrawBitmapCreate(void* image, void** out) {
         if (SUCCEEDED(hr)) { RECT none{}; hr = PushMesh(w, none, 0, c); }
         if (SUCCEEDED(hr)) hr = (c.test & 15) == 3 ? o_DrawBitmapCreate(image, out) : ((DrawMeshCreate_t)S.DrawMesh2DCreate)(w.group, image, out);
         if (c.log) Log(L"genie mesh %p cvi=%.0f,%.0f,%.0f,%.0f hr=%08X", t3d, w.cvi.l, w.cvi.t, w.cvi.r, w.cvi.b, hr);
+        if (SUCCEEDED(hr) && w.kind == KIND_WOBBLE && w.wob.live && !w.wob.image) {
+            // Only an image DWM made for this very animation: then its visual is certainly still alive.
+            auto src = g_cviRoots.find(image);
+            if (src != g_cviRoots.end() && src->second.root && GetTickCount64() - src->second.at < 500) {
+                w.wob.image = image; w.wob.root = src->second.root;
+                InterlockedIncrement((LONG*)((char*)w.wob.image + 8));    // CBaseObject::AddRef
+                InterlockedIncrement((LONG*)((char*)w.wob.root + 8));
+            } else { w.wob.live = false; Log(L"wobble: image source unknown, blur stays a snapshot"); }
+        }
         if (SUCCEEDED(hr)) { w.drawn = true; return hr; }
         EndWarp(t3d, w); g_warps.erase(it);
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log(L"genie mesh faulted; disabled"); g_on = false; }
@@ -527,6 +570,7 @@ void __fastcall Hk_CreateTransformMatrix(void* t3d, M4* out, Vec3* pivot, Vec3* 
             HRESULT hr = ((MeshUpdate_t)S.MeshGeometry2dUpdate)(w.mesh, nullptr, g_pos.data(), g_uv.data(), (UINT)g_pos.size(), g_idx.data(), (UINT)g_idx.size());
             if (FAILED(hr)) Log(L"wobble mesh update hr=%08X", hr);
             if (b.real) PushReal(t3d, w, fade);
+            if (b.live) RedrawImage(w);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             Log(L"wobble frame faulted; disabled");
             g_on = false;
@@ -567,6 +611,8 @@ HRESULT __fastcall Hk_SendSetOpacity(void* visual, double opacity) {
     auto it = g_on ? g_warps.find(visual) : g_warps.end();
     if (it != g_warps.end() && it->second.drawn && it->second.kind == KIND_GENIE && !(Cfg().test & 32)) opacity = it->second.opacity;
     if (it != g_warps.end() && it->second.wob.real && it->second.wob.tlw) opacity = 0;   // the real window is on screen instead
+    if (g_on && it == g_warps.end())
+        for (auto& [t3d, w] : g_warps) if (w.wob.ghost == visual) { opacity = GHOST; break; }
     return o_SendSetOpacity(visual, opacity);
 }
 
@@ -674,6 +720,7 @@ HRESULT __fastcall Hk_ValidateVisual(void* t3d) {
             EndWarp(t3d, it->second);
             g_warps.erase(it);
         } else if (it != g_warps.end() && it->second.wob.real) ShowReal(t3d, it->second);
+        else if (it != g_warps.end() && it->second.wob.live) KeepLive(t3d, it->second);
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log(L"wobble validate faulted; disabled"); g_on = false; }
     return hr;
 }

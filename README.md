@@ -9,7 +9,7 @@ code, so the effects apply to real windows of every program. The same DLL is als
 
 ## Features
 
-- **Wobbly windows**: windows bend like jelly while you drag them.
+- **Wobbly windows**: windows bend like jelly while you drag them, and their blur stays live.
 - **Genie** minimize and restore, plus custom open and close animations.
 - **Dual Kawase blur** in place of the stock blur in Acrylic and Mica.
 - **Own glass material** (blur, tint, luminosity, grain) for windows with a system backdrop.
@@ -73,6 +73,7 @@ speed = 1                     ; multiplies every animation duration
 [blur]
 kawase = on
 strength = 1
+jelly = 1                     ; blur inside wobbling windows: 1 = live, 2 = snapshot, 0 = off (0 needs a restart)
 
 [app:notepad.exe]             ; same keys as [global], for one program
 excluded = 1                  ; leave it to stock DWM
@@ -94,8 +95,7 @@ isn't loaded.
 
 ## Known limitations
 
-- Blur drawn by an app itself, such as Windows Terminal's acrylic, disappears while that window wobbles. System
-  Acrylic stays blurred but freezes until the window settles.
+- The blur inside a wobbling window is live, but can trail a sudden change behind the window by a few frames.
 
 ## License
 

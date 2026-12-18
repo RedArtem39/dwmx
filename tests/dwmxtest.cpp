@@ -285,13 +285,25 @@ static int WobbleShot() {
     }
     ShowWindow(bg, SW_SHOWNOACTIVATE); ShowWindow(fg, SW_SHOWNOACTIVATE);
     auto pump = [](DWORD ms) { DWORD end = GetTickCount() + ms; while (GetTickCount() < end) { MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(2); } };
+    // Another program's window may take its place late: measure only once it is really above the backdrop.
+    auto above = [&] { for (HWND h = GetWindow(fg, GW_HWNDNEXT); h; h = GetWindow(h, GW_HWNDNEXT)) if (h == bg) return true; return false; };
+    for (int i = 0; i < 20 && !above(); i++) { SetWindowPos(fg, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); pump(50); }
+    if (!above()) { wprintf(L"INVALID: the window stays below the backdrop\n"); DestroyWindow(bg); return 1; }
     pump(1000);
     Dup dup; if (!dup.Init()) return 1;
     wchar_t dumpDir[MAX_PATH]{}; bool dump = GetEnvironmentVariableW(L"DWMX_DUMP", dumpDir, MAX_PATH) > 0;
     wchar_t dumpFile[MAX_PATH];
     DWORD t0 = GetTickCount();
+    auto state = [&](const wchar_t* phase) {   // anything that makes the numbers of this run meaningless
+        DWORD cloaked = 0; DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof cloaked);
+        if (above() && !cloaked && !IsIconic(fg) && IsWindowVisible(fg)) return;
+        wchar_t cls[64]{}; GetClassNameW(GetForegroundWindow(), cls, 64);
+        wprintf(L"  INVALID at %s: above backdrop %d, cloaked %lu, minimized %d, visible %d, topmost %d, foreground %s\n", phase, above(), cloaked,
+                IsIconic(fg), IsWindowVisible(fg), (GetWindowLongW(fg, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0, cls);
+    };
     auto measure = [&](const wchar_t* phase) {
         int n = -1; for (int i = 0; i < 100 && n < 0; i++) { MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m); n = dup.Frame(0, 0, 0); }
+        state(phase);
         if (dump) { swprintf_s(dumpFile, L"%s\\w_%s_%05lu.bmp", dumpDir, phase, GetTickCount() - t0); dup.dumpPath = dumpFile; n = -1; for (int i = 0; i < 100 && n < 0; i++) n = dup.Frame(0, 0, 0); }
         RECT fb; DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof fb);
         // Stripe contrast through the window: max-min luma along a row in the window's middle.
@@ -308,6 +320,23 @@ static int WobbleShot() {
             wprintf(L"        content starts at +%d,+%d from frame\n", left, top);
         }
     };
+    // DWMX_WOBBLE_FLIP: composed frames between the backdrop changing colour on screen and the glass following it.
+    auto flipLag = [&](const wchar_t* phase) {
+        g_flip ^= 1; InvalidateRect(bg, nullptr, FALSE); UpdateWindow(bg);
+        RECT fb; DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof fb);
+        int shown = -1;
+        DWORD end = GetTickCount() + 400;
+        for (int f = 0; GetTickCount() < end;) {
+            if (dup.Frame(0, 0, 0) < 0) continue;
+            const BYTE* b = &dup.last[(870 - dup.oy) * dup.lastPitch + (1500 - dup.ox) * 4];
+            const BYTE* q = &dup.last[((fb.top + fb.bottom) / 2 - dup.oy) * dup.lastPitch + ((fb.left + fb.right) / 2 - dup.ox) * 4];
+            if (shown < 0 && (b[0] > b[2]) == (g_flip == 1)) shown = f;
+            if (shown >= 0 && (q[0] > q[2]) == (g_flip == 1)) { wprintf(L"  step lag %s: %d frames\n", phase, f - shown); return; }
+            f++;
+        }
+        wprintf(L"  step lag %s: did not follow\n", phase);
+    };
+    if (flip) { flipLag(L"still"); flipLag(L"still"); }
     measure(L"rest");
     SetPropW(fg, L"dwmx.testdrag", (HANDLE)1);
     RECT r; GetWindowRect(fg, &r);
@@ -336,7 +365,7 @@ static int WobbleShot() {
         if (flip) {
             // Live backdrop check: the colour behind the window flips every 10 steps; through the glass the window's
             // middle must follow (R>B on red, B>R on blue). A frozen backdrop keeps the colour of the drag start.
-            if (i % 10 == 0) { g_flip ^= 1; InvalidateRect(bg, nullptr, FALSE); UpdateWindow(bg); }
+            if (i % 10 == 0) flipLag(L"jelly");
             if (i % 10 == 6) {
                 int n = -1; for (int k = 0; k < 100 && n < 0; k++) n = dup.Frame(0, 0, 0);
                 RECT fb; DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof fb);
@@ -367,6 +396,7 @@ static int WobbleShot() {
                 content += red || blue; bw += grey; total++; sum += (q[0] + q[1] * 2 + q[2]) / 4;
             }
             int c = content * 1000 / total;
+            static bool told; if (!told && !above()) { told = true; state(L"frames"); }
             {   // exact content edges: first coloured pixel scanning down the centre column / right along the middle row
                 auto isC = [&](int x, int y) { const BYTE* q = &dup.last[(y - dup.oy) * dup.lastPitch + (x - dup.ox) * 4]; return (q[2] > 150 && q[1] < 110) || (q[0] > 150 && q[2] < 110); };
                 int cx = (fb.left + fb.right) / 2, cy = (fb.top + fb.bottom) / 2, top = -99, left = -99;

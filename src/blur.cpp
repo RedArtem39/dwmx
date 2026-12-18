@@ -526,7 +526,7 @@ bool BlurStart(const wchar_t* ini, BlurHook hook) {
     }
     g_canUse = (CanUse_t)Sym(core, sect, ini, L"CBackdropVisualImage::CanUseAsEffectInput");
     g_desktopTreeVtbl = Sym(core, sect, ini, L"CDesktopTree::`vftable'");
-    bool want = g_canUse && g_desktopTreeVtbl && GetPrivateProfileIntW(L"blur", L"jelly", 0, cfg) != 0;
+    bool want = g_canUse && g_desktopTreeVtbl && GetPrivateProfileIntW(L"blur", L"jelly", 1, cfg) != 0;
     if (want || g_probeOn)
         if (void* f = Sym(core, sect, ini, L"CVisual::GetBackdropVisualImage"))
             if (hook(f, (void*)Hk_GetBvi, (void**)&o_GetBvi, L"GetBackdropVisualImage")) { g_jellyFix = want; Log(L"jelly backdrop %s", want ? L"on" : L"off"); }
