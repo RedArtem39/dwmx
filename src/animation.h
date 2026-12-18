@@ -5,7 +5,9 @@
 // One window transition. uDWM reads exactly two transforms per open/close storyboard (scale, opacity).
 // Storyboards (theme class "Animations"): 100 open, 101 close, 94 minimize, 95 restore, 98/99 move start/end.
 struct AnimSpec {
-    int mode = 0;              // 0 stock, 1 none (instant), 2 custom
+    int mode = 0;              // 0 stock, 1 none (instant), 2 custom, 3 mesh (minimize/restore: genie.cpp draws it)
+    int style = 0;             // mode 3: warp::Style
+    float amount = 1;          // mode 3: strength of the effect, 0..2
     float scale = 1;           // open: start scale; close: end scale
     float opacity = 0;         // open: start opacity; close: end opacity
     DWORD duration = 250;      // ms, motion

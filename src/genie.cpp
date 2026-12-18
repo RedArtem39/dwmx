@@ -9,6 +9,7 @@
 // with an offset: screen = cvi + (L, T).
 #include "genie.h"
 #include "blur.h"
+#include "warp.h"
 #include <cmath>
 #include <utility>
 #include <vector>
@@ -17,6 +18,8 @@
 void Log(const wchar_t* fmt, ...);
 
 namespace {
+
+using warp::Clamp01; using warp::Smooth; using warp::Lerp; using warp::SampleField; using warp::WN; using warp::WV;
 
 struct Vec3 { float x, y, z; };
 struct M4 { float m[4][4]; };
@@ -69,12 +72,7 @@ thread_local void* t_ensure;      // CTopLevelWindow3D inside EnsureRenderData
 
 enum { ANIM_MINIMIZE = 3, ANIM_RESTORE = 5, ANIM_MOVE_START = 10, ANIM_MOVE_END = 11 };
 enum { KIND_GENIE = 0, KIND_WOBBLE = 1 };
-constexpr int WN = 4;                 // wobble control cells per side
-constexpr int WV = WN + 1;
-
-struct Wobble {
-    float dx[WV * WV]{}, dy[WV * WV]{}, vx[WV * WV]{}, vy[WV * WV]{};
-    int anchor = -1;               // control point that follows the cursor (-1 after the drag)
+struct Wobble : warp::Jelly {
     bool haveLT = false;
     float lastL = 0, lastT = 0;
     LARGE_INTEGER last{};
@@ -103,6 +101,9 @@ struct Warp {
     int type = 0;
     LARGE_INTEGER t0{};
     DWORD duration = 500;
+    int style = warp::GENIE;
+    float amount = 1;
+    float curve[4] = { 0, 0, 1, 1 };
     bool haveRest = false;
     M4 rest{};
     float L = 0, T = 0;            // screen = cvi + (L, T)
@@ -127,21 +128,8 @@ double NowMs(const LARGE_INTEGER& since) {
     LARGE_INTEGER f, n; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&n);
     return (n.QuadPart - since.QuadPart) * 1000.0 / f.QuadPart;
 }
-float Clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
-float Smooth(float v) { v = Clamp01(v); return v * v * (3 - 2 * v); }
-float Lerp(float a, float b, float t) { return a + (b - a) * t; }
-float SmoothEdge(float v) { v = Clamp01(v); return v * v * v * (v * (v * 6 - 15) + 10); }   // smootherstep
 void* Compositor() { return *(void**)((char*)*S.DesktopManagerInstance + 0x30); }
 void Rel(void*& p) { if (p) { ((Release_t)S.Release)(p); p = nullptr; } }
-
-// Genie: the window pours through a funnel that narrows from the window to the taskbar button.
-// Computed in a frame whose "along" axis points from the window toward the button.
-struct Frame {
-    bool vertical = true, flip = false;
-    float A(float x, float y) const { float a = vertical ? y : x; return flip ? -a : a; }
-    float C(float x, float y) const { return vertical ? x : y; }
-    void Out(float a, float c, float* x, float* y) const { if (flip) a = -a; if (vertical) { *x = c; *y = a; } else { *x = a; *y = c; } }
-};
 
 void BuildIndices(int n) {
     if (g_idx.size() == (size_t)n * n * 6) return;
@@ -153,47 +141,20 @@ void BuildIndices(int n) {
     }
 }
 
-// p = 0: the window as is; p = 1: inside the button.
-void BuildGrid(int n, const Warp& w, const RECT& button, float p, const GenieConfig& cfg) {
+// p = 0: the window as is; p = 1: inside the button. Returns the opacity that goes with it.
+float BuildGrid(int n, const Warp& w, const RECT& button, float p) {
     int vn = n + 1;
     g_pos.resize(vn * vn); g_uv.resize(vn * vn);
     BuildIndices(n);
-    bool flat = p <= 0 || IsRectEmpty(&button);
-    float sx0 = w.L + w.cvi.l, sy0 = w.T + w.cvi.t, sx1 = w.L + w.cvi.r, sy1 = w.T + w.cvi.b;   // window on screen
-    float bcx = (button.left + button.right) * 0.5f, bcy = (button.top + button.bottom) * 0.5f;
-    float wcx = (sx0 + sx1) * 0.5f, wcy = (sy0 + sy1) * 0.5f;
-    Frame f;
-    f.vertical = fabsf(bcy - wcy) >= fabsf(bcx - wcx) * 0.5f;   // taskbar at the bottom/top unless clearly sideways
-    f.flip = f.vertical ? bcy < wcy : bcx < wcx;
-    float wa0 = f.A(sx0, sy0), wa1 = f.A(sx1, sy1); if (wa0 > wa1) std::swap(wa0, wa1);
-    float wc0 = f.C(sx0, sy0), wc1 = f.C(sx1, sy1);
-    float ba0 = f.A((float)button.left, (float)button.top), ba1 = f.A((float)button.right, (float)button.bottom); if (ba0 > ba1) std::swap(ba0, ba1);
-    float bc0 = f.C((float)button.left, (float)button.top), bc1 = f.C((float)button.right, (float)button.bottom);
-    // Phase 1 (bend): the near edge stretches to the button and narrows, the sides become S-curves.
-    // Phase 2 (pour): the far edge runs down the same channel into the button.
-    float bend = Smooth(p / cfg.neckPhase);
-    float pour = Smooth((p - cfg.neckPhase * 0.55f) / (1 - cfg.neckPhase * 0.55f));
-    float sink = (ba0 + ba1) * 0.5f;                       // everything ends in the middle of the button
-    float nearEdge = Lerp(wa1, sink, bend), farEdge = Lerp(wa0, sink, pour);
-    if (farEdge > nearEdge) farEdge = nearEdge;
-    float channel = ba0 - wa0; if (channel < 1) channel = 1;
-    for (int j = 0; j < vn; j++) {
-        for (int i = 0; i < vn; i++) {
-            float u = (float)i / n, v = (float)j / n;
-            float tx = Lerp(w.cvi.l, w.cvi.r, u), ty = Lerp(w.cvi.t, w.cvi.b, v);
-            g_uv[j * vn + i] = (cfg.test & 15) == 2 ? P2{ u, v } : P2{ tx, ty };
-            if (flat) { g_pos[j * vn + i] = { tx, ty, 0 }; continue; }
-            float sx = w.L + tx, sy = w.T + ty;
-            float a = f.A(sx, sy), c = f.C(sx, sy);
-            float along = (a - wa0) / (wa1 - wa0);             // 0 far edge .. 1 near edge (toward the button)
-            float rowA = Lerp(farEdge, nearEdge, along);
-            float k = SmoothEdge((rowA - wa0) / channel);      // S-curve of the channel walls
-            float lo = Lerp(wc0, Lerp(wc0, bc0, k), bend), hi = Lerp(wc1, Lerp(wc1, bc1, k), bend);
-            float cc = Lerp(lo, hi, (c - wc0) / (wc1 - wc0));
-            float ox, oy; f.Out(rowA, cc, &ox, &oy);
-            g_pos[j * vn + i] = { ox - w.L, oy - w.T, 0 };
-        }
+    warp::Shape shape(w.style, { w.L + w.cvi.l, w.T + w.cvi.t, w.L + w.cvi.r, w.T + w.cvi.b },
+                      { (float)button.left, (float)button.top, (float)button.right, (float)button.bottom }, p, w.amount);
+    for (int j = 0; j < vn; j++) for (int i = 0; i < vn; i++) {
+        float tx = Lerp(w.cvi.l, w.cvi.r, (float)i / n), ty = Lerp(w.cvi.t, w.cvi.b, (float)j / n), ox, oy;
+        shape.Map(w.L + tx, w.T + ty, &ox, &oy);
+        g_uv[j * vn + i] = { tx, ty };
+        g_pos[j * vn + i] = { ox - w.L, oy - w.T, 0 };
     }
+    return shape.Opacity();
 }
 
 
@@ -212,51 +173,6 @@ bool InMoveDrag(HWND h) {
     GUITHREADINFO gi{ sizeof(gi) };
     if (!GetGUIThreadInfo(GetWindowThreadProcessId(h, nullptr), &gi) || !(gi.flags & GUI_INMOVESIZE) || !gi.hwndMoveSize) return false;
     return gi.hwndMoveSize == h || GetAncestor(gi.hwndMoveSize, GA_ROOT) == h;
-}
-
-void StepWobble(Wobble& b, float dL, float dT, float dt, const GenieConfig& c) {
-    // The window moved by (dL, dT): free points stay where they were in screen space.
-    for (int i = 0; i < WV * WV; i++) if (i != b.anchor) { b.dx[i] -= dL; b.dy[i] -= dT; }
-    const float h = 1.f / 480;
-    int steps = (int)(dt / h) + 1; if (steps > 48) steps = 48;
-    float hh = dt / steps;
-    float ax[WV * WV], ay[WV * WV];
-    for (int s = 0; s < steps; s++) {
-        for (int j = 0; j < WV; j++) for (int i = 0; i < WV; i++) {
-            int k = j * WV + i;
-            float fx = -c.wobblyRestore * b.dx[k] - c.wobblyDamping * b.vx[k];
-            float fy = -c.wobblyRestore * b.dy[k] - c.wobblyDamping * b.vy[k];
-            const int nb[4][2] = { { i - 1, j }, { i + 1, j }, { i, j - 1 }, { i, j + 1 } };
-            for (auto& q : nb) {
-                if (q[0] < 0 || q[0] >= WV || q[1] < 0 || q[1] >= WV) continue;
-                int m = q[1] * WV + q[0];
-                fx += c.wobblyStiffness * (b.dx[m] - b.dx[k]);
-                fy += c.wobblyStiffness * (b.dy[m] - b.dy[k]);
-            }
-            ax[k] = fx; ay[k] = fy;
-        }
-        for (int k = 0; k < WV * WV; k++) {
-            if (k == b.anchor) { b.dx[k] = b.dy[k] = b.vx[k] = b.vy[k] = 0; continue; }
-            b.vx[k] += ax[k] * hh; b.vy[k] += ay[k] * hh;
-            b.dx[k] += b.vx[k] * hh; b.dy[k] += b.vy[k] * hh;
-        }
-    }
-}
-
-float CatmullRom(float p0, float p1, float p2, float p3, float t) {
-    return 0.5f * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t + (-p0 + 3 * p1 - 3 * p2 + p3) * t * t * t);
-}
-
-float SampleField(const float* f, float u, float v) {
-    float gx = u * WN, gy = v * WN;
-    int ix = (int)gx, iy = (int)gy;
-    if (ix > WN - 1) ix = WN - 1;
-    if (iy > WN - 1) iy = WN - 1;
-    float fx = gx - ix, fy = gy - iy;
-    auto at = [&](int x, int y) { x = x < 0 ? 0 : x > WN ? WN : x; y = y < 0 ? 0 : y > WN ? WN : y; return f[y * WV + x]; };
-    float r[4];
-    for (int m = 0; m < 4; m++) r[m] = CatmullRom(at(ix - 1, iy - 1 + m), at(ix, iy - 1 + m), at(ix + 1, iy - 1 + m), at(ix + 2, iy - 1 + m), fx);
-    return CatmullRom(r[0], r[1], r[2], r[3], fy);
 }
 
 void BuildWobbleGrid(int n, const Warp& w, float fade) {
@@ -398,7 +314,7 @@ HRESULT EnsureMesh(Warp& w) {
 }
 
 HRESULT PushMesh(Warp& w, const RECT& button, float p, const GenieConfig& c) {
-    BuildGrid(c.grid, w, button, p, c);
+    w.opacity = BuildGrid(c.grid, w, button, p);
     return ((MeshUpdate_t)S.MeshGeometry2dUpdate)(w.mesh, nullptr, g_pos.data(), g_uv.data(), (UINT)g_pos.size(), g_idx.data(), (UINT)g_idx.size());
 }
 
@@ -426,11 +342,13 @@ HRESULT __fastcall Hk_GetAnimationIds(void* unused, int type, int* sb, int* tgt)
         }
         if (it != g_warps.end()) { EndWarp(t3d, it->second); g_warps.erase(it); }
         bool wobble = type == ANIM_MOVE_START && c.wobbly && t3d == g_wobblePending;
-        if (!wobble && (!c.enabled || (type != ANIM_MINIMIZE && type != ANIM_RESTORE))) return hr;
+        if (!wobble && !(type == ANIM_MINIMIZE && c.minimize.enabled) && !(type == ANIM_RESTORE && c.restore.enabled)) return hr;
         Warp w;
         w.type = type;
         QueryPerformanceCounter(&w.t0);
-        w.duration = c.duration;
+        const MeshAnim& m = type == ANIM_MINIMIZE ? c.minimize : c.restore;
+        w.duration = m.duration; w.style = m.style; w.amount = m.amount;
+        memcpy(w.curve, m.curve, sizeof w.curve);
         if (wobble) {
             w.kind = KIND_WOBBLE;
             w.hwnd = HwndOf(t3d);
@@ -540,20 +458,12 @@ void __fastcall Hk_CreateTransformMatrix(void* t3d, M4* out, Vec3* pivot, Vec3* 
                     if (c.log) Log(L"wobble settle %p", t3d);
                 }
             }
-            if (dt > 0) StepWobble(b, dL, dT, dt, c);
+            if (dt > 0) warp::StepJelly(b, dL, dT, dt, { c.wobblyStiffness, c.wobblyRestore, c.wobblyDamping });
             float fade = 1;
             if (b.ending && dt > 0) {
-                // Calm down smoothly: an exponential pull toward rest that grows over time (no snap at the end),
-                // and finish only once the window really is still, so handing it back to DWM is invisible.
+                // Finish only once the window really is still, so handing it back to DWM is invisible.
                 float e = (float)NowMs(b.settle0) / 1000.f;
-                float calm = expf(-dt * Lerp(0.f, 7.f, Clamp01(e / 0.9f)));
-                float maxD = 0, maxV = 0;
-                for (int k = 0; k < WV * WV; k++) {
-                    b.dx[k] *= calm; b.dy[k] *= calm; b.vx[k] *= calm; b.vy[k] *= calm;
-                    maxD = max(maxD, max(fabsf(b.dx[k]), fabsf(b.dy[k])));
-                    maxV = max(maxV, max(fabsf(b.vx[k]), fabsf(b.vy[k])));
-                }
-                bool still = maxD < 0.35f && maxV < 6.f;
+                bool still = warp::CalmJelly(b, dt, e);
                 // Safety net only: a window that somehow never calms is eased flat over 300 ms.
                 float cap = c.wobblySettle / 1000.f;
                 if (e > cap) { fade = 1 - Smooth((e - cap) / 0.3f); if (fade <= 0) still = true; }
@@ -593,11 +503,11 @@ void __fastcall Hk_CreateTransformMatrix(void* t3d, M4* out, Vec3* pivot, Vec3* 
         if (c.test & 16) o_CreateTransformMatrix(t3d, out, pivot, rot, tr, origin, scale); else *out = w.rest;
         RECT button = *(RECT*)((char*)t3d + 0x100);
         float t = (float)(NowMs(w.t0) / max(w.duration, 1ul));
-        float p = w.type == ANIM_MINIMIZE ? Clamp01(t) : 1 - Clamp01(t);
+        t = warp::Bezier(w.curve, t);
+        float p = w.type == ANIM_MINIMIZE ? t : 1 - t;
         if (c.test) p = 0;
         HRESULT hr = PushMesh(w, button, p, c);
         if (FAILED(hr)) Log(L"genie mesh update hr=%08X", hr);
-        w.opacity = 1 - Smooth((p - 0.85f) / 0.15f);
         if (c.log) Log(L"genie %p p=%.2f LT=%.0f,%.0f button=%d,%d,%d,%d", t3d, p, w.L, w.T, button.left, button.top, button.right, button.bottom);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Log(L"genie frame faulted; disabled");

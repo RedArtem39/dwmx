@@ -2,11 +2,18 @@
 #pragma once
 #include <windows.h>
 
-struct GenieConfig {
-    bool enabled = false;      // [animations] minimize = genie
-    bool log = false;
+// Minimize or restore drawn by dwmx on a mesh: [animations] minimize = genie | shrink | swirl | wave | squash | fall
+struct MeshAnim {
+    bool enabled = false;
+    int style = 0;             // warp::Style
     DWORD duration = 520;      // ms (the theme storyboard is set to the same length)
-    float neckPhase = 0.45f;   // share of the animation in which the funnel forms
+    float amount = 1;          // strength of the effect, 0..2
+    float curve[4] = { 0, 0, 1, 1 };
+};
+
+struct GenieConfig {
+    MeshAnim minimize, restore;
+    bool log = false;
     int grid = 20;             // mesh cells per side
     int test = 0;              // 1: mesh stays undeformed (debug)
     bool wobbly = false;       // [animations] wobbly = on

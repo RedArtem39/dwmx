@@ -374,10 +374,14 @@ DWORD WINAPI Worker(void*) {
             AnimConfig anc = AnimLoadConfig(ini);
             AnimSetConfig(anc);
             GenieConfig gc;
-            wchar_t mv[32]; GetPrivateProfileStringW(L"animations", L"minimize", L"", mv, 32, ini);
-            gc.enabled = _wcsicmp(mv, L"genie") == 0;
+            auto mesh = [&](const AnimSpec& a, MeshAnim* m) {
+                m->enabled = a.mode == 3; m->style = a.style; m->amount = a.amount;
+                m->duration = (DWORD)(a.duration * anc.durationScale + 0.5f);   // what the storyboard gets
+                memcpy(m->curve, a.curve, sizeof m->curve);
+            };
+            mesh(anc.minimize, &gc.minimize);
+            mesh(anc.restore, &gc.restore);
             gc.log = anc.log;
-            gc.duration = GetPrivateProfileIntW(L"animations", L"genie_duration", 520, ini);
             gc.test = GetPrivateProfileIntW(L"animations", L"genie_test", 0, ini);
             gc.grid = GetPrivateProfileIntW(L"animations", L"genie_grid", 20, ini);
             gc.wobbly = anc.wobbly;
@@ -475,6 +479,7 @@ bool CreateSharedState() {
     g_section = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(DwmxShared), DWMX_SECTION);
     bool existed = GetLastError() == ERROR_ALREADY_EXISTS;
     g_event = CreateEventW(&sa, FALSE, FALSE, DWMX_EVENT);
+    CreateEventW(&sa, TRUE, TRUE, DWMX_STYLES);   // only its existence matters (settings program)
     if (sd) LocalFree(sd);
     if (!g_section || !g_event) { Log(L"shared state: %lu", GetLastError()); return false; }
     g_shared = (DwmxShared*)MapViewOfFile(g_section, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(DwmxShared));

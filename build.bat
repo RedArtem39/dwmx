@@ -19,4 +19,7 @@ cl %CF% /Fo:build\dwmxd_ src\dwmxctl.cpp /Fe:out\dwmxd.exe /link dbghelp.lib adv
 rem dwmx-setup.exe: the installer, with everything above embedded
 rc /nologo /fo build\setup.res src\setup.rc || exit /b 1
 cl %CF% src\setup.cpp build\setup.res /Fe:out\dwmx-setup.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'" || exit /b 1
+rem dwmx-config.exe: the settings window, a separate program
+rc /nologo /fo build\config.res gui\config.rc || exit /b 1
+cl %CF% gui\config.cpp build\config.res /Fe:out\dwmx-config.exe /link /SUBSYSTEM:WINDOWS || exit /b 1
 echo Build OK

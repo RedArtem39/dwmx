@@ -3,6 +3,7 @@
 // (GetThemeAnimationProperty / GetThemeAnimationTransform / GetThemeTimingFunction, classes "Animations" and
 // "TimingFunction"). We patch those three imports of uDWM.dll and rewrite what it gets back.
 #include "animation.h"
+#include "warp.h"
 #include <uxtheme.h>
 #include <cstdio>
 #include <mutex>
@@ -140,7 +141,7 @@ HRESULT WINAPI Hk_GetTransform(HTHEME th, int sb, int target, DWORD idx, TA_TRAN
         t->dwDurationTime = 0;
     } else if (s && s->mode == 2 && (sb == SB_OPEN || sb == SB_CLOSE)) {
         CustomTransform(c, sb, *s, idx, t, cb);
-    } else if (s && s->mode == 3) {                // genie: DWM's storyboard only runs the clock, the mesh moves
+    } else if (s && s->mode == 3) {                // mesh: DWM's storyboard only runs the clock, the mesh moves
         t->dwStartTime = 0;
         t->dwDurationTime = Scaled(c, s->duration);
         bool toStart = sb == SB_MINIMIZE;          // minimize stays at its start values, restore at its end values
@@ -265,13 +266,20 @@ void AnimStop() {
 //   open = stock | none | custom      (also close, minimize, restore)
 //   open_scale = 0.9  open_opacity = 0  open_duration = 320  open_fade = 160
 //   open_curve = 0.16, 1, 0.3, 1      cubic bezier
-// minimize/restore take only _duration and _curve.
+// minimize/restore take _duration and _curve, and can be drawn by dwmx: genie | shrink | swirl | wave | squash | fall,
+// with _amount = 0..2 (strength). genie_duration is the default _duration of those.
 static void ReadSpec(const wchar_t* ini, const wchar_t* name, AnimSpec* s) {
     wchar_t key[64], buf[128];
     auto get = [&](const wchar_t* suffix) { swprintf(key, 64, L"%s%s", name, suffix); GetPrivateProfileStringW(L"animations", key, L"", buf, 128, ini); return buf[0] != 0; };
     if (get(L"")) s->mode = _wcsnicmp(buf, L"none", 4) == 0 ? 1 : _wcsnicmp(buf, L"custom", 6) == 0 ? 2 : 0;
-    // genie (minimize/restore): DWM's storyboard keeps running only as a clock of the genie's length.
-    if (get(L"") && _wcsnicmp(buf, L"genie", 5) == 0) { s->mode = 3; s->duration = GetPrivateProfileIntW(L"animations", L"genie_duration", 520, ini); }
+    // Mesh styles (minimize/restore): DWM's storyboard keeps running only as a clock of the same length.
+    bool path = wcscmp(name, L"minimize") == 0 || wcscmp(name, L"restore") == 0;
+    if (int st = path && get(L"") ? warp::StyleFromName(buf) : -1; st >= 0) {
+        s->mode = 3; s->style = st;
+        s->duration = GetPrivateProfileIntW(L"animations", L"genie_duration", 520, ini);
+        warp::DefaultCurve(st, name[0] == L'r', s->curve);
+    }
+    if (get(L"_amount")) { float a = (float)_wtof(buf); s->amount = a >= 0 && a <= 2 ? a : 1; }
     if (get(L"_scale")) s->scale = (float)_wtof(buf);
     if (get(L"_opacity")) s->opacity = (float)_wtof(buf);
     if (get(L"_duration")) s->duration = (DWORD)_wtoi(buf);
@@ -287,10 +295,10 @@ AnimConfig AnimLoadConfig(const wchar_t* ini) {
     c.durationScale = (float)_wtof(sp);
     if (!(c.durationScale >= 0 && c.durationScale <= 10)) c.durationScale = 1;
     // dwmx defaults for "custom": a soft rise on open, a quick sink on close.
-    c.open = { 0, 0.90f, 0, 340, 170, { 0.16f, 1, 0.3f, 1 } };
-    c.close = { 0, 0.94f, 0, 190, 150, { 0.4f, 0, 0.7f, 0.2f } };
-    c.minimize = { 0, 1, 1, 420, 0, { 0.5f, 0, 0.3f, 1 } };
-    c.restore = { 0, 1, 1, 420, 0, { 0.25f, 0.8f, 0.3f, 1 } };
+    c.open = { 0, 0, 1, 0.90f, 0, 340, 170, { 0.16f, 1, 0.3f, 1 } };
+    c.close = { 0, 0, 1, 0.94f, 0, 190, 150, { 0.4f, 0, 0.7f, 0.2f } };
+    c.minimize = { 0, 0, 1, 1, 1, 420, 0, { 0.5f, 0, 0.3f, 1 } };
+    c.restore = { 0, 0, 1, 1, 1, 420, 0, { 0.25f, 0.8f, 0.3f, 1 } };
     ReadSpec(ini, L"open", &c.open);
     ReadSpec(ini, L"close", &c.close);
     ReadSpec(ini, L"minimize", &c.minimize);

@@ -7,6 +7,7 @@
 #define DWMX_PROTOCOL 1
 #define DWMX_SECTION L"Local\\dwmx-state-v1"
 #define DWMX_EVENT   L"Local\\dwmx-dirty-v1"
+#define DWMX_STYLES  L"Local\\dwmx-mesh-styles-v1"   // event that exists while the engine knows the warp.h styles
 #define DWMX_SLOTS 4096
 
 enum : DWORD {
