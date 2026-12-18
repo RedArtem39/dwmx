@@ -255,8 +255,12 @@ void BuildWobbleGrid(int n, const Warp& w, float fade) {
     g_pos.resize(vn * vn); g_uv.resize(vn * vn);
     BuildIndices(n);
     for (int j = 0; j < vn; j++) for (int i = 0; i < vn; i++) {
-        float u = (float)i / n, v = (float)j / n;
-        float tx = Lerp(w.cvi.l, w.cvi.r, u), ty = Lerp(w.cvi.t, w.cvi.b, v);
+        // The image's texels run from (0,0) to its size; (cvi.l, cvi.t) is only where its corner sits relative to the
+        // window. Cover all of it: starting at cvi.l cut the shadow off by its margin on the right and at the bottom.
+        // The springs keep their old mapping, so every point of the window moves exactly as before.
+        float cw = w.cvi.r - w.cvi.l, ch = w.cvi.b - w.cvi.t;
+        float tx = cw * i / n, ty = ch * j / n;
+        float u = cw > 0 ? Clamp01((tx - w.cvi.l) / cw) : 0, v = ch > 0 ? Clamp01((ty - w.cvi.t) / ch) : 0;
         // DWM's move storyboard lifts the window by its translation (0,4) in this matrix; the real window has no
         // lift, so take it out or the window jumps by it when DWM swaps the real window back in.
         float px = tx - w.wob.liftX, py = ty - w.wob.liftY;
