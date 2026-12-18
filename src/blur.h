@@ -16,4 +16,5 @@ struct BlurConfig {
 bool BlurStart(const wchar_t* symbolsIni, BlurHook hook);
 void BlurSetConfig(const BlurConfig& c);
 void BlurProbeTick();
+void BlurJellyAlive();   // genie: a window is wobbling this frame (expires by itself after 500 ms)
 void BlurStop();

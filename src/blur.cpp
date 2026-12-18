@@ -408,14 +408,86 @@ void __fastcall Hk_Fallback(void* a, void* scale, void* input) {
     o_Fallback(a, scale, input);
 }
 
+// Who asks for a backdrop, for which visual tree, and what comes back. Plain reads of what DWM itself just used.
+struct InputSlot { volatile LONG64 key; volatile LONG hits, empty, cached; float m[9], rc[4]; void* bitmap; } g_inputs[24];
+InputSlot* SlotFor(LONG from, void* tree) {
+    LONG vt = (LONG)(*(char**)tree - g_core);
+    LONG64 key = ((LONG64)from << 32) | (ULONG)vt;
+    for (InputSlot& s : g_inputs) {
+        LONG64 was = InterlockedCompareExchange64(&s.key, key, 0);
+        if (was == 0 || was == key) { InterlockedIncrement(&s.hits); return &s; }
+    }
+    return nullptr;
+}
+using WbtInput_t = HRESULT(__fastcall*)(char* dctx, void* scale, char* input);
+WbtInput_t o_WbtInput;
+HRESULT __fastcall Hk_WbtInput(char* dctx, void* scale, char* input) {
+    LONG from = (LONG)((char*)_ReturnAddress() - g_core);
+    HRESULT hr = o_WbtInput(dctx, scale, input);
+    if (InputSlot* s = SlotFor(from, *(void**)(dctx + 0x1f08))) {
+        if (!*(void**)input) InterlockedIncrement(&s->empty);
+        if (char* v = *(char**)(dctx + 0xc90)) if (**(DWORD**)(v + 0xe8) & 0x200000) InterlockedIncrement(&s->cached);
+        s->bitmap = *(void**)input;
+        memcpy(s->m, input + 0x30, sizeof s->m);
+        memcpy(s->rc, input + 0x54, sizeof s->rc);
+    }
+    return hr;
+}
+// Jelly: a wobbling window is drawn from a copy (CCachedVisualImage) whose own tree has nothing behind the window, so
+// a backdrop brush (Terminal's acrylic) blurs emptiness. The visuals are shared with the desktop tree, and each keeps
+// the backdrop it has on the desktop: hand that one out. CVisual embeds its desktop tree data, whose vector at +0x90
+// owns the backdrop images; they are freed on this same thread, and the caller takes its own reference to the bitmap.
+using CanUse_t = bool(__fastcall*)(void* bvi);
+CanUse_t g_canUse;
+void* g_desktopTreeVtbl;
+bool g_jellyFix, g_probeOn;
+volatile LONG64 g_jellyUntil;
+volatile LONG g_jellyHits, g_jellyMiss;
+char* JellyBackdrop(void* visual, void* tree, char* own) {
+    if (!g_jellyFix || !g_on || (LONG64)GetTickCount64() > g_jellyUntil || *(void**)tree == g_desktopTreeVtbl) return nullptr;
+    char** b = *(char***)((char*)visual + 0x148 + 0x90);
+    char** e = *(char***)((char*)visual + 0x148 + 0x98);
+    if (!b || e <= b || !*b || *b == own || !g_canUse(*b)) { InterlockedIncrement(&g_jellyMiss); return nullptr; }
+    return *b;
+}
+
+using GetBvi_t = char*(__fastcall*)(void* visual, char** path);
+GetBvi_t o_GetBvi;
+char* __fastcall Hk_GetBvi(void* visual, char** path) {
+    LONG from = (LONG)((char*)_ReturnAddress() - g_core);
+    char* bvi = o_GetBvi(visual, path);
+    if (char* real = JellyBackdrop(visual, *(void**)(path[1] - 8), bvi)) { InterlockedIncrement(&g_jellyHits); return real; }
+    if (!g_probeOn) return bvi;
+    if (InputSlot* s = SlotFor(from, *(void**)(path[1] - 8))) {
+        if (!bvi) InterlockedIncrement(&s->empty);
+        else {
+            s->bitmap = bvi;
+            memcpy(s->m, bvi + 0x60, 16);
+            memcpy(s->rc, bvi + 0x828, 16);
+        }
+    }
+    return bvi;
+}
+
 } // namespace
 
 // Engine worker thread.
 void BlurProbeTick() {
-    if (!o_Fallback) return;
+    if (g_jellyFix && Cfg().log) {
+        LONG h = InterlockedExchange(&g_jellyHits, 0), m = InterlockedExchange(&g_jellyMiss, 0);
+        if (h || m) Log(L"jelly backdrop: given %ld, missing %ld", h, m);
+    }
+    if (!g_probeOn) return;
     for (ProbeSlot& p : g_probe)
         if (LONG n = InterlockedExchange(&p.hits, 0)) Log(L"blur probe: no backdrop at dwmcore+%lx x%ld", p.rva, n);
+    for (InputSlot& s : g_inputs)
+        if (LONG n = InterlockedExchange(&s.hits, 0))
+            Log(L"blur probe: from %lx tree vt %lx x%ld empty %ld cached %ld last %p m %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f rc %.1f,%.1f,%.1f,%.1f",
+                (LONG)(s.key >> 32), (LONG)s.key, n, InterlockedExchange(&s.empty, 0), InterlockedExchange(&s.cached, 0), s.bitmap,
+                s.m[0], s.m[1], s.m[2], s.m[3], s.m[4], s.m[5], s.m[6], s.m[7], s.rc[0], s.rc[1], s.rc[2], s.rc[3]);
 }
+
+void BlurJellyAlive() { InterlockedExchange64(&g_jellyUntil, (LONG64)GetTickCount64() + 500); }
 
 bool BlurStart(const wchar_t* ini, BlurHook hook) {
     HMODULE core = GetModuleHandleW(L"dwmcore.dll");
@@ -445,11 +517,19 @@ bool BlurStart(const wchar_t* ini, BlurHook hook) {
     wchar_t cfg[MAX_PATH];
     wcscpy_s(cfg, ini);
     wcscpy_s(wcsrchr(cfg, L'\\') + 1, 16, L"dwmx.ini");
-    if (GetPrivateProfileIntW(L"blur", L"probe", 0, cfg)) {
-        g_core = (char*)core;
-        if (void* f = Sym(core, sect, ini, L"CDrawingContext::SetEffectInputToTransparentBlack"))
-            if (hook(f, (void*)Hk_Fallback, (void**)&o_Fallback, L"SetEffectInputToTransparentBlack")) Log(L"blur probe on");
+    g_core = (char*)core;
+    g_probeOn = GetPrivateProfileIntW(L"blur", L"probe", 0, cfg) != 0;
+    if (g_probeOn) {
+        if (void* f = Sym(core, sect, ini, L"CDrawingContext::SetEffectInputToTransparentBlack")) hook(f, (void*)Hk_Fallback, (void**)&o_Fallback, L"SetEffectInputToTransparentBlack");
+        if (void* f = Sym(core, sect, ini, L"CDrawingContext::GetWindowBackgroundTreatmentEffectInput")) hook(f, (void*)Hk_WbtInput, (void**)&o_WbtInput, L"GetWindowBackgroundTreatmentEffectInput");
+        Log(L"blur probe on");
     }
+    g_canUse = (CanUse_t)Sym(core, sect, ini, L"CBackdropVisualImage::CanUseAsEffectInput");
+    g_desktopTreeVtbl = Sym(core, sect, ini, L"CDesktopTree::`vftable'");
+    bool want = g_canUse && g_desktopTreeVtbl && GetPrivateProfileIntW(L"blur", L"jelly", 0, cfg) != 0;
+    if (want || g_probeOn)
+        if (void* f = Sym(core, sect, ini, L"CVisual::GetBackdropVisualImage"))
+            if (hook(f, (void*)Hk_GetBvi, (void**)&o_GetBvi, L"GetBackdropVisualImage")) { g_jellyFix = want; Log(L"jelly backdrop %s", want ? L"on" : L"off"); }
     return true;
 }
 

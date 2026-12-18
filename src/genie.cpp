@@ -8,6 +8,7 @@
 // vertices every frame. The matrix is pinned to the window's rest placement, so CVI pixels map 1:1 to the screen
 // with an offset: screen = cvi + (L, T).
 #include "genie.h"
+#include "blur.h"
 #include <cmath>
 #include <utility>
 #include <vector>
@@ -521,6 +522,7 @@ void __fastcall Hk_CreateTransformMatrix(void* t3d, M4* out, Vec3* pivot, Vec3* 
                     b.finished = true;
                 }
             }
+            BlurJellyAlive();
             BuildWobbleGrid(c.grid, w, fade);
             HRESULT hr = ((MeshUpdate_t)S.MeshGeometry2dUpdate)(w.mesh, nullptr, g_pos.data(), g_uv.data(), (UINT)g_pos.size(), g_idx.data(), (UINT)g_idx.size());
             if (FAILED(hr)) Log(L"wobble mesh update hr=%08X", hr);
@@ -630,6 +632,7 @@ HRESULT __fastcall Hk_OffsetUpdated(void* t3d, bool flag) {
         if (*(int*)((char*)t3d + 0x154) != 0 || *((char*)t3d + 0xf8) != 0) return hr;   // DWM is animating it
         HWND h = hw;
         if (!InMoveDrag(h)) return hr;
+        BlurJellyAlive();
         g_wobblePending = t3d;
         HRESULT sh = ((StartAnimation_t)S.StartAnimation)(t3d, ANIM_MOVE_START);
         g_wobblePending = nullptr;
