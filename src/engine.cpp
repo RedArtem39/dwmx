@@ -515,12 +515,13 @@ bool EngineStart(HMODULE self) {
     if (!ok) { MH_Uninitialize(); return false; }
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) { Log(L"MH_EnableHook failed"); MH_Uninitialize(); return false; }
     g_enabled = true;
-    if (!AnimStart(GetModuleHandleW(L"udwm.dll"))) Log(L"animations unavailable");
     {
         HMODULE udwm = GetModuleHandleW(L"udwm.dll");
         wchar_t ini[MAX_PATH]; swprintf(ini, MAX_PATH, L"%s\\symbols.ini", g_dataDir);
         DWORD ts, size; ModuleStamp(udwm, &ts, &size);
         wchar_t sect[64]; swprintf(sect, 64, L"udwm.dll-%08X-%08X", ts, size);
+        auto hook = [](void* t, void* d, void** o, const wchar_t* n) { return Hook(t, d, o, n) && MH_EnableHook(t) == MH_OK; };
+        if (!AnimStart(udwm, Sym(udwm, sect, ini, L"CTopLevelWindow3D::ConvertTimingFunctionToInterpolationParameters"), hook)) Log(L"animations unavailable");
         GenieSyms gs{
             Sym(udwm, sect, ini, L"CTopLevelWindow3D::CreateTransformMatrix"),
             Sym(udwm, sect, ini, L"CTopLevelWindow3D::EnsureSecondaryWindowRepresentation"),
@@ -550,9 +551,9 @@ bool EngineStart(HMODULE self) {
             Sym(udwm, sect, ini, L"CVisualProxy::SetTransform"),
             S.GetEffectiveSystemBackdropType,
             S.DesktopManagerInstance, S.DwmInstanceLock };
-        if (MH_STATUS st = MH_OK; GenieStart(gs, [](void* t, void* d, void** o, const wchar_t* n) { return Hook(t, d, o, n) && MH_EnableHook(t) == MH_OK; })) Log(L"genie ready");
+        if (MH_STATUS st = MH_OK; GenieStart(gs, hook)) Log(L"genie ready");
         else { (void)st; Log(L"genie unavailable"); }
-        if (BlurStart(ini, [](void* t, void* d, void** o, const wchar_t* n) { return Hook(t, d, o, n) && MH_EnableHook(t) == MH_OK; })) Log(L"blur ready");
+        if (BlurStart(ini, hook)) Log(L"blur ready");
         else Log(L"blur unavailable");
     }
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);

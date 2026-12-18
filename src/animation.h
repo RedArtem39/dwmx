@@ -24,7 +24,9 @@ struct AnimConfig {
     DWORD wobblySettle = 1400; // ms the window may keep wobbling after the drag ends
 };
 
-bool AnimStart(HMODULE udwm);   // patches uDWM's uxtheme imports
+using AnimHook = bool (*)(void* target, void* detour, void** original, const wchar_t* name);
+// Patches uDWM's uxtheme imports. convertTiming = CTopLevelWindow3D::ConvertTimingFunctionToInterpolationParameters, optional.
+bool AnimStart(HMODULE udwm, void* convertTiming, AnimHook hook);
 void AnimStop();
 void AnimSetConfig(const AnimConfig& c);
 AnimConfig AnimLoadConfig(const wchar_t* ini);

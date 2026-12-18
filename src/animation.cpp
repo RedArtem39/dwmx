@@ -166,24 +166,46 @@ HRESULT WINAPI Hk_GetTransform(HTHEME th, int sb, int target, DWORD idx, TA_TRAN
     return hr;
 }
 
+// uDWM replaces any bezier whose two control points lie on the same side of the diagonal with a fixed ease-in or
+// ease-out. The curves we hand out are put back exactly as they are. Both calls happen back to back on DWM's UI thread.
+thread_local const void* t_ours;      // the buffer Hk_GetTiming filled last
+struct InterpolationParameters { int type, pad; double x0, y0, x1, y1; };   // type 5 = this bezier
+using Convert_t = InterpolationParameters*(__fastcall*)(void* t3d, InterpolationParameters* out, const TA_TIMINGFUNCTION* f);
+Convert_t o_Convert;
+InterpolationParameters* __fastcall Hk_Convert(void* t3d, InterpolationParameters* out, const TA_TIMINGFUNCTION* f) {
+    InterpolationParameters* r = o_Convert(t3d, out, f);
+    if (g_on && f && f == t_ours) {
+        auto b = (const TA_CUBIC_BEZIER*)f;
+        *out = { 5, 0, b->rX0, b->rY0, b->rX1, b->rY1 };
+    }
+    t_ours = nullptr;
+    return r;
+}
+
 HRESULT WINAPI Hk_GetTiming(HTHEME th, int id, TA_TIMINGFUNCTION* f, DWORD cb, DWORD* cbOut) {
     int mapped = id == g_tfMinimize ? TF_BASE + SB_MINIMIZE * 2 : id == g_tfRestore ? TF_BASE + SB_RESTORE * 2 : id;
     if (mapped != id) {
         AnimConfig c = Cfg();
         if (SpecFor(c, mapped == TF_BASE + SB_MINIMIZE * 2 ? SB_MINIMIZE : SB_RESTORE)->mode != 2) mapped = id;
     }
-    if (g_on && mapped >= TF_BASE && mapped < TF_BASE + 512 && f && cb >= sizeof(TA_CUBIC_BEZIER)) {
+    if (g_on && mapped >= TF_BASE && mapped < TF_BASE + 512) {
+        if (!f || cb < sizeof(TA_CUBIC_BEZIER)) {      // uDWM asks for the size first; any other answer = linear motion
+            if (cbOut) *cbOut = sizeof(TA_CUBIC_BEZIER);
+            return HRESULT_FROM_WIN32(ERROR_MORE_DATA);
+        }
         AnimConfig c = Cfg();
         int sb = (mapped - TF_BASE) / 2;
         bool fadeCurve = (mapped - TF_BASE) & 1;
         const AnimSpec* s = SpecFor(c, sb);
         auto b = (TA_CUBIC_BEZIER*)f;
         b->header.eTimingFunctionType = TTFT_CUBIC_BEZIER;
+        t_ours = f;
         if (fadeCurve || !s) { b->rX0 = 0.2f; b->rY0 = 0; b->rX1 = 0.4f; b->rY1 = 1; }   // gentle ease-out for opacity
         else { b->rX0 = s->curve[0]; b->rY0 = s->curve[1]; b->rX1 = s->curve[2]; b->rY1 = s->curve[3]; }
         if (cbOut) *cbOut = sizeof(TA_CUBIC_BEZIER);
         return S_OK;
     }
+    t_ours = nullptr;
     HRESULT hr = o_GetTiming(th, id, f, cb, cbOut);
     if (!g_on || FAILED(hr) || !f) return hr;
     AnimConfig c = Cfg();
@@ -240,7 +262,7 @@ void* RealExport(const char* name) {
 
 } // namespace
 
-bool AnimStart(HMODULE udwm) {
+bool AnimStart(HMODULE udwm, void* convertTiming, AnimHook hook) {
     g_slotProp = FindImport(udwm, "GetThemeAnimationProperty");
     g_slotTransform = FindImport(udwm, "GetThemeAnimationTransform");
     g_slotTiming = FindImport(udwm, "GetThemeTimingFunction");
@@ -250,6 +272,7 @@ bool AnimStart(HMODULE udwm) {
     o_GetTiming = (GetTiming_t)RealExport("GetThemeTimingFunction");
     if (!o_GetProp || !o_GetTransform || !o_GetTiming) { Log(L"anim: uxtheme exports missing"); return false; }
     Log(L"anim: slots %p %p %p currently -> %p %p %p", g_slotProp, g_slotTransform, g_slotTiming, *g_slotProp, *g_slotTransform, *g_slotTiming);
+    if (!convertTiming || !hook(convertTiming, (void*)Hk_Convert, (void**)&o_Convert, L"ConvertTimingFunction")) Log(L"anim: DWM will simplify some curves");
     g_on = true;
     return Patch(g_slotProp, (void*)Hk_GetProp) && Patch(g_slotTransform, (void*)Hk_GetTransform) && Patch(g_slotTiming, (void*)Hk_GetTiming);
 }

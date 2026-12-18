@@ -10,12 +10,13 @@ code, so the effects apply to real windows of every program. The same DLL is als
 ## Features
 
 - **Wobbly windows**: windows bend like jelly while you drag them, and their blur stays live.
-- **Genie** minimize and restore, plus custom open and close animations.
+- **Genie** minimize and restore and five more styles (shrink, swirl, wave, squash, fall), plus custom open and close animations.
 - **Dual Kawase blur** in place of the stock blur in Acrylic and Mica.
 - **Own glass material** (blur, tint, luminosity, grain) for windows with a system backdrop.
 - **Corners, borders and shadows**, globally or per program.
 
-Settings live in `%ProgramData%\dwmx\dwmx.ini` and apply as soon as the file is saved.
+Settings live in `%ProgramData%\dwmx\dwmx.ini` and apply as soon as the file is saved. `dwmx-config.exe` edits them in a
+window with live previews.
 
 ## Requirements
 
@@ -32,7 +33,8 @@ Edit the `VCVARS` path at the top of `build.bat` to match your installation, the
 build.bat
 ```
 
-Everything lands in `out\`. The main results are `dwmx-setup.exe` (the installer) and `dwmxctl.exe` (the command-line tool).
+Everything lands in `out\`. The main results are `dwmx-setup.exe` (the installer), `dwmx-config.exe` (the settings window, a
+separate program) and `dwmxctl.exe` (the command-line tool).
 
 ## Installing
 
@@ -65,8 +67,11 @@ backdrop = glass              ; replace Mica/Acrylic with the dwmx material
 [animations]
 open = custom                 ; stock | none | custom
 close = custom
-minimize = genie              ; stock | none | custom | genie
+minimize = genie              ; stock | none | custom | genie | shrink | swirl | wave | squash | fall
 restore = genie
+minimize_duration = 520       ; ms; also open_, close_, restore_
+minimize_amount = 1           ; strength of the style, 0..2; also restore_
+open_curve = 0.16, 1, 0.3, 1  ; cubic bezier; also close_, minimize_, restore_
 wobbly = on
 speed = 1                     ; multiplies every animation duration
 
