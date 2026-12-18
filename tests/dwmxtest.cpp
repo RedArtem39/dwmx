@@ -272,7 +272,8 @@ static int WobbleShot() {
     HWND bg = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"dwmxstripes", L"", WS_POPUP, 600, 250, 1000, 650, nullptr, nullptr, wc.hInstance, nullptr);
     HWND fg = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"dwmxwobble", L"dwmx wobble", WS_OVERLAPPEDWINDOW, 660, 320, 460, 360, nullptr, nullptr, wc.hInstance, nullptr);
     BOOL dark = TRUE; DwmSetWindowAttribute(fg, 20, &dark, sizeof dark);
-    int sbt = 3; DwmSetWindowAttribute(fg, 38, &sbt, sizeof sbt);
+    bool plain = GetEnvironmentVariableW(L"DWMX_WOBBLE_PLAIN", nullptr, 0) > 0;   // no material: an ordinary window
+    int sbt = 3; if (!plain) DwmSetWindowAttribute(fg, 38, &sbt, sizeof sbt);
     MARGINS mg{ -1, -1, -1, -1 }; if (!opaque) DwmExtendFrameIntoClientArea(fg, &mg);
     // DWMX_WOBBLE_HWND: test an existing window of another program (its own acrylic) instead of ours.
     wchar_t ext[32]{}; GetEnvironmentVariableW(L"DWMX_WOBBLE_HWND", ext, 32);
