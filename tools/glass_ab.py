@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-# glass_ab.py [explorer]: stripe contrast through a new Terminal (or Explorer) window, rest vs wobble, glass mode off/on
+# glass_ab.py [explorer]: stripe contrast through a new Terminal (or Explorer) window, rest vs wobble.
+# Frames go to %TEMP%/dwmx-glass (or DWMX_DUMP).
 import ctypes,subprocess,time,os,re,sys
 EXP='explorer' in sys.argv
 from ctypes import wintypes as w
@@ -13,11 +14,6 @@ def terms():
         if b.value==('CabinetWClass' if EXP else 'CASCADIA_HOSTING_WINDOW_CLASS') and u.IsWindowVisible(h): r.add(h)
         return True
     u.EnumWindows(P(cb),0);return r
-INI='C:/ProgramData/dwmx/dwmx.ini'
-def live(v):
-    with open(INI,'r+b') as f:
-        s=f.read();s=re.sub(rb'wobbly_real_glass = \d',b'wobbly_real_glass = %d'%v,s);f.seek(0);f.write(s);f.truncate()
-    time.sleep(2)
 before=terms()
 subprocess.Popen(['explorer.exe','C:\\Windows\\Fonts\\..\\Web'] if EXP else ['wt.exe','-w','new','new-tab','--title','dwmxglass','cmd','/k','cls'])
 h=None
@@ -27,13 +23,13 @@ for _ in range(50):
 print('terminal',h)
 assert h
 time.sleep(2)
-base=r'C:\Users\User\AppData\Local\Temp\claude\s\509161310799\scratchpad\ab'
+d=os.environ.get('DWMX_DUMP') or os.path.join(os.environ['TEMP'],'dwmx-glass');os.makedirs(d,exist_ok=True)
 try:
-    for v in (0,1):
-        live(v);d=base+('x' if EXP else '')+str(v);os.makedirs(d,exist_ok=True)
-        for x in os.listdir(d): os.remove(os.path.join(d,x))
-        e=dict(os.environ,DWMX_WOBBLE_HWND=str(h),DWMX_DUMP=d)
-        o=subprocess.run([r'C:\Users\User\Desktop\dwmx\out\dwmxtest.exe','wobble'],env=e,capture_output=True,timeout=25).stdout.decode(errors='replace')
-        print('== wobbly_real_glass',v);print('\n'.join(re.findall(r'\w+\s+\d+ ms  stripes through window:\s+\d+',o)))
+    for x in os.listdir(d):
+        if x.endswith('.bmp'): os.remove(os.path.join(d,x))
+    e=dict(os.environ,DWMX_WOBBLE_HWND=str(h),DWMX_DUMP=d)
+    print('start',time.strftime('%H:%M:%S'))
+    o=subprocess.run([os.path.join(os.path.dirname(__file__),'..','out','dwmxtest.exe'),'wobble'],env=e,capture_output=True,timeout=25).stdout.decode(errors='replace')
+    print('\n'.join(re.findall(r'\w+\s+\d+ ms  stripes through window:\s+\d+',o)) or o[-1500:])
 finally:
-    live(1);u.PostMessageW(h,0x10,0,0)
+    print('end',time.strftime('%H:%M:%S'));u.PostMessageW(h,0x10,0,0)
