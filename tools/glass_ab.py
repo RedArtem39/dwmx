@@ -13,7 +13,7 @@ def terms():
 INI='C:/ProgramData/dwmx/dwmx.ini'
 def live(v):
     with open(INI,'r+b') as f:
-        s=f.read();s=re.sub(rb'wobbly_live_backdrop = \d',b'wobbly_live_backdrop = %d'%v,s);f.seek(0);f.write(s);f.truncate()
+        s=f.read();s=re.sub(rb'wobbly_real_glass = \d',b'wobbly_real_glass = %d'%v,s);f.seek(0);f.write(s);f.truncate()
     time.sleep(2)
 before=terms()
 subprocess.Popen(['wt.exe','-w','new','new-tab','--title','dwmxglass','cmd','/k','cls'])
@@ -31,6 +31,6 @@ try:
         for x in os.listdir(d): os.remove(os.path.join(d,x))
         e=dict(os.environ,DWMX_WOBBLE_HWND=str(h),DWMX_DUMP=d)
         o=subprocess.run([r'C:\Users\User\Desktop\dwmx\out\dwmxtest.exe','wobble'],env=e,capture_output=True,timeout=25).stdout.decode(errors='replace')
-        print('== live_backdrop',v);print('\n'.join(re.findall(r'\w+\s+\d+ ms  stripes through window:\s+\d+',o)))
+        print('== wobbly_real_glass',v);print('\n'.join(re.findall(r'\w+\s+\d+ ms  stripes through window:\s+\d+',o)))
 finally:
     live(1);u.PostMessageW(h,0x10,0,0)

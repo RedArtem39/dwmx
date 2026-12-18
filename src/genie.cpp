@@ -35,6 +35,10 @@ using ValidateVisual_t = HRESULT(__fastcall*)(void* t3d);
 using GlobalTime_t = HRESULT(__fastcall*)(void* visual);
 using TlwShowWindow_t = HRESULT(__fastcall*)(void* tlw, bool show);
 using StopAnimation_t = HRESULT(__fastcall*)(void* t3d);
+using Unhide_t = void(__fastcall*)(void* visual);
+using MatrixUpdate_t = HRESULT(__fastcall*)(void* matrix, const float* m3x2);
+using SetTransform_t = HRESULT(__fastcall*)(void* visualProxy, void* transform);
+using BackdropType_t = int(__fastcall*)(void* tlw);
 using SetClip_t = HRESULT(__fastcall*)(void* visualProxy, void* geometry);
 using CreateProxy_t = HRESULT(__fastcall*)(void* compositor, void** out);
 using MeshUpdate_t = HRESULT(__fastcall*)(void* mesh, void* unused, const P3* pos, const P2* uv, UINT count, const UINT* idx, UINT idxCount);
@@ -79,6 +83,10 @@ struct Wobble {
     bool haveOrigin = false, loggedOrigin = false;
     bool stopNow = false;          // resized: stop DWM's move animation on the next validate
     float ox = 0, oy = 0;
+    bool real = false;             // window with blur: the real window is shown and transformed, the image is not
+    char* tlw = nullptr;           // its CTopLevelWindow, once shown
+    void* matrix = nullptr;        // CMatrixTransformProxy* on it
+    int pin = -1;                  // the grabbed control point, kept under the cursor
     float liftX = 0, liftY = 0;    // DWM's move-storyboard translation baked into the matrix          // CVI texel (0,0) relative to DWM's matrix origin, from DWM's own window rect
 };
 
@@ -261,11 +269,77 @@ void BuildWobbleGrid(int n, const Warp& w, float fade) {
 void* g_wobblePending;   // t3d we are starting a move animation for
 std::unordered_map<void*, RECT> g_lastRect;   // t3d -> DWM's window rect at its last offset change
 
+// ---- wobble of a window with blur ----
+// A backdrop (Mica, Acrylic, an app's own host-backdrop brush) is only right while dwmcore draws the real window on the
+// desktop: in the cached image it is missing or stale. So for such windows the image is kept but fully transparent
+// (DWM's animation machinery and our springs run on it unchanged), and the real window is shown and follows the springs
+// through an ordinary 2D transform. That can stretch, lean and lag, not bend. uDWM calls on its UI thread only.
+char* TlwOf(void* t3d) {
+    char* wd = *(char**)((char*)t3d + 0x120);
+    return wd ? *(char**)(wd + 0x1b8) : nullptr;
+}
+
+bool HasGlass(void* t3d, HWND h) {
+    char* tlw = TlwOf(t3d);
+    if (!tlw || *(void**)(tlw + 0x38)) return false;               // DWM already transforms this window: leave that alone
+    if (((BackdropType_t)S.GetBackdropType)(tlw) > 1) return true;  // Mica, Acrylic, tabbed
+    if (*(void**)(tlw + 0x100)) return true;                       // CAccent: SetWindowCompositionAttribute blur
+    return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;   // composes itself (Terminal, WinUI): may hold its own acrylic
+}
+
+// DWM hides the real window for the animation, again on every validate: undo the visibility part exactly the way its
+// ShowWindow(true) does, so its own bookkeeping stays right.
+void ShowReal(void* t3d, Warp& w) {
+    char* tlw = TlwOf(t3d);
+    if (!w.drawn || !tlw || !(tlw[0xc8] & 1) || *(int*)(tlw + 0x28) <= 0) return;
+    if (!w.wob.tlw) { w.wob.tlw = tlw; o_SendSetOpacity(t3d, 0); }
+    ((Unhide_t)S.VisualUnhide)(tlw);
+    tlw[0xc8] &= ~1;
+}
+
+// The 2D transform closest to the spring field (least squares over the control points), in window pixels.
+void PushReal(void* t3d, Warp& w, float fade) {
+    Wobble& b = w.wob;
+    char* tlw = TlwOf(t3d);
+    if (!tlw) return;
+    if (!b.matrix) {
+        if (FAILED(((CreateProxy_t)S.CreateMatrixTransformProxy)(Compositor(), &b.matrix)) || !b.matrix) return;
+        if (FAILED(((SetTransform_t)S.SetTransform)(*(void**)(tlw + 0x10), b.matrix))) { Rel(b.matrix); return; }
+    }
+    float ax = 0, bx = 0, cx = 0, ay = 0, by = 0, cy = 0, uu = 0;
+    for (int j = 0; j < WV; j++) for (int i = 0; i < WV; i++) {
+        int k = j * WV + i; float u = (float)i / WN - .5f, v = (float)j / WN - .5f;
+        ax += b.dx[k]; bx += b.dx[k] * u; cx += b.dx[k] * v;
+        ay += b.dy[k]; by += b.dy[k] * u; cy += b.dy[k] * v;
+        uu += u * u;
+    }
+    const float n = WV * WV;
+    ax /= n; ay /= n; bx /= uu; cx /= uu; by /= uu; cy /= uu;
+    // The grabbed point stays under the cursor; after release that hold fades out instead of letting go at once.
+    if (b.pin >= 0) {
+        float u = (float)(b.pin % WV) / WN - .5f, v = (float)(b.pin / WV) / WN - .5f;
+        float hold = b.ending ? expf(-(float)NowMs(b.settle0) / 120.f) : 1.f;
+        ax -= (ax + bx * u + cx * v - b.dx[b.pin]) * hold; ay -= (ay + by * u + cy * v - b.dy[b.pin]) * hold;
+    }
+    float iw = 1 / max(w.cvi.r - w.cvi.l, 1.f), ih = 1 / max(w.cvi.b - w.cvi.t, 1.f);
+    float u0 = -w.cvi.l * iw - .5f, v0 = -w.cvi.t * ih - .5f;      // the window's (0,0) in the field
+    float m[6] = { 1 + bx * iw * fade, by * iw * fade, cx * ih * fade, 1 + cy * ih * fade,
+                   (ax + bx * u0 + cx * v0) * fade, (ay + by * u0 + cy * v0) * fade };
+    ((MatrixUpdate_t)S.MatrixTransformUpdate)(b.matrix, m);
+}
+
 void EndWarp(void* t3d, Warp& w) {
     if (w.kind == KIND_WOBBLE && w.wob.registered) { ((GlobalTime_t)S.UnregisterGlobalTime)(t3d); w.wob.registered = false; }
     // We may have sent our own opacity to this visual (genie fade, wobble hand-off); DWM only re-sends when its
     // stored value changes, so put DWM's value back or the next animation of this window would be invisible.
     if (w.kind == KIND_GENIE && w.drawn) o_SendSetOpacity(t3d, *(double*)((char*)t3d + 0x78));
+    if (w.wob.real) {
+        // Order matters only within this batch: image visible again (DWM drops it), real window undistorted.
+        if (w.wob.matrix && TlwOf(t3d) == w.wob.tlw) { const float id[6] = { 1, 0, 0, 1, 0, 0 }; ((MatrixUpdate_t)S.MatrixTransformUpdate)(w.wob.matrix, id); }
+        Rel(w.wob.matrix);
+        w.wob.tlw = nullptr;
+        o_SendSetOpacity(t3d, *(double*)((char*)t3d + 0x78));
+    }
     Rel(w.group); Rel(w.mesh);
 }
 
@@ -323,6 +397,9 @@ HRESULT __fastcall Hk_GetAnimationIds(void* unused, int type, int* sb, int* tgt)
             float gv = r.bottom > r.top ? (float)(cur.y - r.top) / (r.bottom - r.top) : 0.f;
             int ai = (int)(Clamp01(gu) * WN + 0.5f), aj = (int)(Clamp01(gv) * WN + 0.5f);
             w.wob.anchor = aj * WV + ai;
+            w.wob.pin = w.wob.anchor;
+            w.wob.real = c.wobblyRealGlass && HasGlass(t3d, w.hwnd);
+            if (c.log) Log(L"wobble %s hwnd=%p", w.wob.real ? L"real window (glass)" : L"mesh", w.hwnd);
         }
         g_warps[t3d] = w;
         if (!(c.test & 128)) ((ClearInstructions_t)S.ClearInstructions)(t3d);   // rebuild: our DrawMesh2D replaces the DrawBitmap
@@ -436,6 +513,7 @@ void __fastcall Hk_CreateTransformMatrix(void* t3d, M4* out, Vec3* pivot, Vec3* 
             BuildWobbleGrid(c.grid, w, fade);
             HRESULT hr = ((MeshUpdate_t)S.MeshGeometry2dUpdate)(w.mesh, nullptr, g_pos.data(), g_uv.data(), (UINT)g_pos.size(), g_idx.data(), (UINT)g_idx.size());
             if (FAILED(hr)) Log(L"wobble mesh update hr=%08X", hr);
+            if (b.real) PushReal(t3d, w, fade);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             Log(L"wobble frame faulted; disabled");
             g_on = false;
@@ -475,6 +553,7 @@ void __fastcall Hk_CreateTransformMatrix(void* t3d, M4* out, Vec3* pivot, Vec3* 
 HRESULT __fastcall Hk_SendSetOpacity(void* visual, double opacity) {
     auto it = g_on ? g_warps.find(visual) : g_warps.end();
     if (it != g_warps.end() && it->second.drawn && it->second.kind == KIND_GENIE && !(Cfg().test & 32)) opacity = it->second.opacity;
+    if (it != g_warps.end() && it->second.wob.real && it->second.wob.tlw) opacity = 0;   // the real window is on screen instead
     return o_SendSetOpacity(visual, opacity);
 }
 
@@ -580,7 +659,7 @@ HRESULT __fastcall Hk_ValidateVisual(void* t3d) {
             if (Cfg().log) Log(L"wobble done %p", t3d);
             EndWarp(t3d, it->second);
             g_warps.erase(it);
-        }
+        } else if (it != g_warps.end() && it->second.wob.real) ShowReal(t3d, it->second);
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log(L"wobble validate faulted; disabled"); g_on = false; }
     return hr;
 }
