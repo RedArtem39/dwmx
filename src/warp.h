@@ -24,8 +24,8 @@ inline float Bezier(const float c[4], float x) {
 }
 
 // ---------------------------------------------------------------- minimize / restore
-enum Style { GENIE = 0, SHRINK, SWIRL, WAVE, SQUASH, FALL, STYLE_COUNT };
-inline const wchar_t* const kStyleNames[STYLE_COUNT] = { L"genie", L"shrink", L"swirl", L"wave", L"squash", L"fall" };
+enum Style { GENIE = 0, SHRINK, SWIRL, WAVE, SQUASH, FALL, PORTAL, STYLE_COUNT };   // PORTAL: close only, into the window's own middle
+inline const wchar_t* const kStyleNames[STYLE_COUNT] = { L"genie", L"shrink", L"swirl", L"wave", L"squash", L"fall", L"portal" };
 inline int StyleFromName(const wchar_t* s) {
     for (int i = 0; i < STYLE_COUNT; i++) {
         size_t n = wcslen(kStyleNames[i]);
@@ -120,6 +120,15 @@ public:
             sx = sy = q < 0 ? q : q * q;
             turn = 0.45f * amount * Clamp01(q) * (bcx < wcx ? -1.f : 1.f);
             break;
+        case PORTAL: {                                         // down a drain: the middle goes first and drags the rest round
+            float r = sqrtf((dx * dx + dy * dy) / (ww * ww + wh * wh)) * 2;             // 0 centre .. 1 corner
+            go = 1;
+            sx = Smooth(Clamp01(q) * 1.55f - 0.55f * r);
+            turn = PI * 1.5f * amount * q * q * (1.5f - r * 0.8f);
+            *ox = bcx + (dx * cosf(turn) - dy * sinf(turn)) * (1 - sx);
+            *oy = bcy + (dx * sinf(turn) + dy * cosf(turn)) * (1 - sx);
+            return;
+        }
         default: go = q < 0 ? 0 : q; break;
         }
         float s = Lerp(1, end, sx), cs = cosf(turn), sn = sinf(turn);
@@ -130,6 +139,7 @@ public:
     }
 
     float Opacity() const {
+        if (style == PORTAL) return p >= 1 ? 0.f : 1 - Smooth((p - 0.85f) / 0.15f);
         float from = style == FALL ? 0.55f : style == SWIRL || style == SHRINK || style == WAVE ? 0.7f : 0.85f;
         return 1 - Smooth((p - from) / (1 - from));
     }

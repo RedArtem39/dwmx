@@ -4,6 +4,7 @@
 #include "engine.h"
 #include "config.h"
 #include "shared.h"
+#include "portal.h"
 #include "material.h"
 #include "animation.h"
 #include "genie.h"
@@ -86,6 +87,7 @@ GetBackdropType_t o_GetBackdropType;
 SetState_t o_SetState;
 
 // ---------- state ----------
+PortalShared* g_portalShared; HANDLE g_portalEvent;   // portal.h
 DwmxShared* g_shared;
 HANDLE g_section, g_event, g_stopEvent, g_worker;
 volatile bool g_enabled;      // false = every hook is a pure passthrough
@@ -381,6 +383,10 @@ DWORD WINAPI Worker(void*) {
             };
             mesh(anc.minimize, &gc.minimize);
             mesh(anc.restore, &gc.restore);
+            mesh(anc.close, &gc.close);
+            gc.portalHold = GetPrivateProfileIntW(L"animations", L"portal_hold", kPortalHold, ini);
+            wchar_t pc[32]; GetPrivateProfileStringW(L"animations", L"portal_color", L"", pc, 32, ini);
+            gc.portalColor = pc[0] == L'#' ? wcstoul(pc + 1, nullptr, 16) & 0xFFFFFF : kPortalColor;
             gc.log = anc.log;
             gc.test = GetPrivateProfileIntW(L"animations", L"genie_test", 0, ini);
             gc.grid = GetPrivateProfileIntW(L"animations", L"genie_grid", 20, ini);
@@ -464,6 +470,16 @@ bool ResolveSymbols() {
     return true;
 }
 
+void SendPortal(const RECT& window, DWORD pull, DWORD hold, DWORD color) {
+    if (!g_portalShared || !g_portalEvent) return;
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    LONG n = g_portalShared->head;
+    g_portalShared->q[(ULONG)n % 16] = { now.QuadPart, window, pull, hold, color, 0 };
+    MemoryBarrier();
+    g_portalShared->head = n + 1;
+    SetEvent(g_portalEvent);
+}
+
 bool Hook(void* target, void* detour, void** orig, const wchar_t* name) {
     MH_STATUS s = MH_CreateHook(target, detour, orig);
     if (s != MH_OK) { Log(L"MH_CreateHook %s: %S", name, MH_StatusToString(s)); return false; }
@@ -480,6 +496,9 @@ bool CreateSharedState() {
     bool existed = GetLastError() == ERROR_ALREADY_EXISTS;
     g_event = CreateEventW(&sa, FALSE, FALSE, DWMX_EVENT);
     CreateEventW(&sa, TRUE, TRUE, DWMX_STYLES);   // only its existence matters (settings program)
+    if (HANDLE ps = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(PortalShared), DWMX_PORTAL_SECTION))
+        g_portalShared = (PortalShared*)MapViewOfFile(ps, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(PortalShared));
+    g_portalEvent = CreateEventW(&sa, FALSE, FALSE, DWMX_PORTAL_EVENT);
     if (sd) LocalFree(sd);
     if (!g_section || !g_event) { Log(L"shared state: %lu", GetLastError()); return false; }
     g_shared = (DwmxShared*)MapViewOfFile(g_section, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(DwmxShared));
@@ -550,8 +569,9 @@ bool EngineStart(HMODULE self) {
             Sym(udwm, sect, ini, L"CMatrixTransformProxy::Update"),
             Sym(udwm, sect, ini, L"CVisualProxy::SetTransform"),
             S.GetEffectiveSystemBackdropType,
+            Sym(udwm, sect, ini, L"CTopLevelWindow3D::~CTopLevelWindow3D"),
             S.DesktopManagerInstance, S.DwmInstanceLock };
-        if (MH_STATUS st = MH_OK; GenieStart(gs, hook)) Log(L"genie ready");
+        if (MH_STATUS st = MH_OK; GenieStart(gs, hook, SendPortal)) Log(L"genie ready");
         else { (void)st; Log(L"genie unavailable"); }
         if (BlurStart(ini, hook)) Log(L"blur ready");
         else Log(L"blur unavailable");

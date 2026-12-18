@@ -144,7 +144,7 @@ HRESULT WINAPI Hk_GetTransform(HTHEME th, int sb, int target, DWORD idx, TA_TRAN
     } else if (s && s->mode == 3) {                // mesh: DWM's storyboard only runs the clock, the mesh moves
         t->dwStartTime = 0;
         t->dwDurationTime = Scaled(c, s->duration);
-        bool toStart = sb == SB_MINIMIZE;          // minimize stays at its start values, restore at its end values
+        bool toStart = sb != SB_RESTORE;           // minimize and close stay at their start values, restore at its end values
         switch (t->eTransformType) {
         case TATT_OPACITY: { auto o = (TA_TRANSFORM_OPACITY*)t; if (toStart) o->rOpacity = o->rInitialOpacity; else o->rInitialOpacity = o->rOpacity; break; }
         case TATT_CLIP: { auto k = (TA_TRANSFORM_CLIP*)t;
@@ -291,15 +291,17 @@ void AnimStop() {
 //   open_curve = 0.16, 1, 0.3, 1      cubic bezier
 // minimize/restore take _duration and _curve, and can be drawn by dwmx: genie | shrink | swirl | wave | squash | fall,
 // with _amount = 0..2 (strength). genie_duration is the default _duration of those.
+//   close = portal                    the window falls into a portal (close_duration, close_amount, close_curve)
+//   portal_hold = 2000  portal_color = #4F8DFF
 static void ReadSpec(const wchar_t* ini, const wchar_t* name, AnimSpec* s) {
     wchar_t key[64], buf[128];
     auto get = [&](const wchar_t* suffix) { swprintf(key, 64, L"%s%s", name, suffix); GetPrivateProfileStringW(L"animations", key, L"", buf, 128, ini); return buf[0] != 0; };
     if (get(L"")) s->mode = _wcsnicmp(buf, L"none", 4) == 0 ? 1 : _wcsnicmp(buf, L"custom", 6) == 0 ? 2 : 0;
     // Mesh styles (minimize/restore): DWM's storyboard keeps running only as a clock of the same length.
-    bool path = wcscmp(name, L"minimize") == 0 || wcscmp(name, L"restore") == 0;
-    if (int st = path && get(L"") ? warp::StyleFromName(buf) : -1; st >= 0) {
+    bool path = wcscmp(name, L"minimize") == 0 || wcscmp(name, L"restore") == 0, close = wcscmp(name, L"close") == 0;
+    if (int st = (path || close) && get(L"") ? warp::StyleFromName(buf) : -1; st >= 0 && close == (st == warp::PORTAL)) {
         s->mode = 3; s->style = st;
-        s->duration = GetPrivateProfileIntW(L"animations", L"genie_duration", 520, ini);
+        s->duration = close ? 700 : GetPrivateProfileIntW(L"animations", L"genie_duration", 520, ini);
         warp::DefaultCurve(st, name[0] == L'r', s->curve);
     }
     if (get(L"_amount")) { float a = (float)_wtof(buf); s->amount = a >= 0 && a <= 2 ? a : 1; }

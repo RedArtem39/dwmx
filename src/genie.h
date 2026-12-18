@@ -13,6 +13,9 @@ struct MeshAnim {
 
 struct GenieConfig {
     MeshAnim minimize, restore;
+    MeshAnim close;            // [animations] close = portal
+    DWORD portalHold = 2000;   // ms the portal stays after the window is gone
+    DWORD portalColor = 0;     // 0xRRGGBB
     bool log = false;
     int grid = 20;             // mesh cells per side
     int test = 0;              // 1: mesh stays undeformed (debug)
@@ -53,11 +56,14 @@ struct GenieSyms {
     void* MatrixTransformUpdate;
     void* SetTransform;
     void* GetBackdropType;
+    void* Destructor;          // CTopLevelWindow3D::~CTopLevelWindow3D
     void** DesktopManagerInstance;
     CRITICAL_SECTION* DwmLock;
 };
 
+// Called on DWM's UI thread when a window starts falling into its portal. Must not block.
+using PortalSink = void (*)(const RECT& window, DWORD pull, DWORD hold, DWORD color);
 using GenieHook = bool (*)(void* target, void* detour, void** orig, const wchar_t* name);
-bool GenieStart(const GenieSyms& syms, GenieHook hook);
+bool GenieStart(const GenieSyms& syms, GenieHook hook, PortalSink portal);
 void GenieSetConfig(const GenieConfig& c);
 void GenieStop();

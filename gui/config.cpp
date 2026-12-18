@@ -4,6 +4,7 @@
 //   dwmx-config.exe [--ini file]
 #include "ui.h"
 #include "ini.h"
+#include "../src/portal.h"
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <commdlg.h>
@@ -30,6 +31,7 @@ static std::string g_atStart;         // what "put it back" restores
 static bool g_dirty, g_saveFailed, g_linkRestore = true;
 static ULONGLONG g_dirtyAt;
 static FILETIME g_stamp;
+static bool g_portal, g_portalHost;   // the engine knows close = portal; the process that draws it is running
 static bool g_engine, g_styles;       // engine running; it knows the mesh styles (refreshed once a second)
 static const char A[] = "animations", B[] = "blur", G[] = "global";
 
@@ -69,7 +71,8 @@ static const std::vector<Preset> kOpen = {
     { L"Издалека", "custom", 1.12f, 0, 320, 200, "0.16, 1, 0.3, 1" }, { L"Проявление", "custom", 1, 0, 220, 220, "0.2, 0, 0.4, 1" },
     { L"Резкое", "custom", .96f, 0, 150, 90, "0.2, 0, 0, 1" }, { L"Обычное", "stock" }, { L"Без анимации", "none" } };
 static const std::vector<Preset> kClose = {
-    { L"Мягкое", "custom", .94f, 0, 190, 150, "0.4, 0, 0.7, 0.2" }, { L"Схлопывание", "custom", .60f, 0, 260, 180, "0.5, 0, 0.9, 0.4" },
+    { L"Портал", "portal", 1, 0, 700 },
+       { L"Мягкое", "custom", .94f, 0, 190, 150, "0.4, 0, 0.7, 0.2" }, { L"Схлопывание", "custom", .60f, 0, 260, 180, "0.5, 0, 0.9, 0.4" },
     { L"Навстречу", "custom", 1.08f, 0, 220, 190, "0.3, 0, 0.7, 1" }, { L"Растворение", "custom", 1, 0, 200, 200, "0.2, 0, 0.4, 1" },
     { L"Резкое", "custom", .97f, 0, 110, 90, "0.4, 0, 0.7, 0.2" }, { L"Обычное", "stock" }, { L"Без анимации", "none" } };
 static const std::vector<Preset> kMin = {
@@ -93,9 +96,10 @@ static Anim ReadAnim(int t) {
     std::string n = kAnim[t];
     Anim a;
     a.mode = g_ini.Get(A, n, "stock");
-    a.style = t >= MINIMIZE ? warp::StyleFromName(std::wstring(a.mode.begin(), a.mode.end()).c_str()) : -1;
+    a.style = t == OPEN ? -1 : warp::StyleFromName(std::wstring(a.mode.begin(), a.mode.end()).c_str());
+    if (a.style >= 0 && (t == CLOSE) != (a.style == warp::PORTAL)) a.style = -1;
     a.scale = GetF(A, n + "_scale", def[t][0]);
-    a.duration = GetF(A, n + "_duration", a.style >= 0 ? GetF(A, "genie_duration", 520) : def[t][1]);
+    a.duration = GetF(A, n + "_duration", t == CLOSE && a.style >= 0 ? 700 : a.style >= 0 ? GetF(A, "genie_duration", 520) : def[t][1]);
     a.fade = GetF(A, n + "_fade", def[t][2]);
     a.opacity = GetF(A, n + "_opacity", 0);
     a.amount = GetF(A, n + "_amount", 1);
@@ -111,20 +115,51 @@ static void ApplyPreset(int t, const Preset& p) {
     SetS(A, n, p.mode);
     if (!p.duration) return;
     SetF(A, n + "_duration", (float)p.duration);
-    if (t < MINIMIZE) { SetF(A, n + "_scale", p.scale); SetF(A, n + "_opacity", p.opacity); SetF(A, n + "_fade", (float)p.fade); }
+    if (Is(p.mode, "custom")) { SetF(A, n + "_scale", p.scale); SetF(A, n + "_opacity", p.opacity); SetF(A, n + "_fade", (float)p.fade); }
     else Unset(A, n + "_amount");
     if (p.curve) SetS(A, n + "_curve", p.curve); else Unset(A, n + "_curve");
 }
 static bool Matches(int t, const Anim& a, const Preset& p) {
     if (!Is(a.mode, p.mode)) return false;
     if (t >= MINIMIZE) return t != RESTORE || a.style != warp::SHRINK || (a.curve[1] > 1 || a.curve[3] > 1) == (p.curve != nullptr);
-    if (!p.duration) return true;
+    if (!p.duration || a.style >= 0) return true;
     float c[4] = {};
     sscanf_s(p.curve, "%f , %f , %f , %f", &c[0], &c[1], &c[2], &c[3]);
     for (int i = 0; i < 4; i++) if (fabsf(c[i] - a.curve[i]) > .006f) return false;
     return fabsf(a.scale - p.scale) < .006f && fabsf(a.duration - p.duration) < 1 && fabsf(a.fade - p.fade) < 1 && fabsf(a.opacity - p.opacity) < .006f;
 }
 static float Speed() { float s = GetF(A, "speed", 1); return s >= 0 && s <= 10 ? s : 1; }
+
+static UINT PortalColor() { std::string v = g_ini.Get(A, "portal_color"); return v.size() >= 7 && v[0] == '#' ? strtoul(v.substr(1, 6).c_str(), nullptr, 16) : kPortalColor; }
+static float PortalHold() { return std::clamp(GetF(A, "portal_hold", (float)kPortalHold), 0.f, 60000.f); }
+// A sketch of src/portal.cpp. `ms` since the close began.
+static void MockPortal(Point c, float radius, float ms, float pull, float hold) {
+    float x = Clamp01(ms / (pull * .75f)) - 1, open = 1 + 2.1f * x * x * x + 1.1f * x * x, s = Clamp01((ms - pull - hold) / 420);
+    open *= 1 - warp::Smooth((s - .12f) / .88f);
+    float rad = radius * open, t = ms / 1000;
+    if (rad < 1) return;
+    UINT col = PortalColor(), hot = Mix(col, 0xFFFFFF, .72f);
+    float fill = warp::Smooth((ms / pull - .3f) / .6f);
+    auto disc = [&](float r, const std::vector<D2D1_GRADIENT_STOP>& st) {
+        ID2D1GradientStopCollection* sc = nullptr; ID2D1RadialGradientBrush* b = nullptr;
+        g_rt->CreateGradientStopCollection(st.data(), (UINT32)st.size(), &sc);
+        if (sc) g_rt->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties(c, Point2F(), r, r), sc, &b);
+        if (b) { g_rt->FillEllipse(D2D1::Ellipse(c, r, r), b); b->Release(); }
+        if (sc) sc->Release();
+    };
+    disc(rad * 1.45f, { { .66f, ColorF(col, .45f) }, { 1, ColorF(col, 0) } });
+    disc(rad, { { 0, ColorF(0x020308, fill) }, { .35f, ColorF(Mix(0x020308, col, .06f), Lerp(fill, 1, .25f)) }, { 1, ColorF(Mix(0x020308, col, .5f), .95f) } });
+    for (int k = 0; k < 9; k++) {                              // spiral arms
+        Point q{};
+        for (int i = 0; i <= 14; i++) {
+            float n = Lerp(1 - .04f * (k % 3), .25f, i / 14.f), a = k * .698f - 2.6f * logf(n + .06f) - t * 1.5f;
+            Point e = Point2F(c.x + cosf(a) * rad * n, c.y + sinf(a) * rad * n);
+            if (i) g_rt->DrawLine(q, e, Br(Mix(col, hot, .4f), .6f * n * n), rad * .035f * n + .4f);
+            q = e;
+        }
+    }
+    g_rt->DrawEllipse(D2D1::Ellipse(c, rad, rad), Br(hot), 2);
+}
 
 static void AnimPreview(const Rect& r, int t, const Anim& a) {
     Desktop(r);
@@ -134,13 +169,19 @@ static void AnimPreview(const Rect& r, int t, const Anim& a) {
     bool none = Is(a.mode, "none"), stock = a.style < 0 && !none && !Is(a.mode, "custom"), appears = t == OPEN || t == RESTORE;
     float dur = none ? 0 : stock ? (t == CLOSE ? 170.f : 250.f) : a.duration, fade = none ? 0 : stock ? 150 : a.fade;   // stock: about what Windows does
     dur *= Speed(); fade *= Speed();
-    const float before = 550, after = 850, total = std::max(dur, t < MINIMIZE ? fade : 0.f);
+    const float before = 550, after = 850, total = a.style == warp::PORTAL ? dur + PortalHold() + 420 : std::max(dur, t < MINIMIZE && !none ? fade : 0.f);
     float now = (float)(GetTickCount64() - g_previewT0);
     if (now > before + total + after) { g_previewT0 = GetTickCount64(); now = 0; }
     g_busy = true;
     float ms = now - before, x = dur > 0 ? Clamp01(ms / dur) : ms >= 0 ? 1.f : 0.f;
     float back = appears ? 1 - Clamp01((now - (before + total + after - 180)) / 180) : 1;   // quietly off before the next round
     if (ms < 0) { if (!appears) MockWindow(win, Same, Clamp01(now / 180)); }
+    else if (a.style == warp::PORTAL) {
+        Point c = Point2F((win.left + win.right) / 2, (win.top + win.bottom) / 2);
+        warp::Shape shape(a.style, { win.left, win.top, win.right, win.bottom }, { c.x - 1, c.y - 1, c.x + 1, c.y + 1 }, warp::Bezier(a.curve, x), a.amount);
+        MockWindow(win, [&](float px, float py) { Point q; shape.Map(px, py, &q.x, &q.y); return q; }, shape.Opacity());
+        MockPortal(c, (win.bottom - win.top) * .42f, ms, std::max(dur, 1.f), PortalHold());
+    }
     else if (t < MINIMIZE) {
         static const float st[4] = { .1f, .9f, .2f, 1 };
         float s0 = stock ? .9f : a.scale, o0 = stock ? 0 : a.opacity, e = warp::Bezier(stock ? st : a.curve, x), s = t == OPEN ? Lerp(s0, 1, e) : Lerp(1, s0, e);
@@ -185,16 +226,32 @@ static void PageAnimations(float x, float r) {
             SetF(A, n + suffix, v);
             if (t == MINIMIZE && g_linkRestore && Is(g_ini.Get(A, "restore"), a.mode.c_str())) SetF(A, std::string("restore") + suffix, v);
         };
-        float def = t >= MINIMIZE ? 420.f : t == OPEN ? 340.f : 190.f;
+        float def = a.style == warp::PORTAL ? 700.f : t >= MINIMIZE ? 420.f : t == OPEN ? 340.f : 190.f;
         for (auto& p : list) if (p.duration && Matches(t, a, p)) def = (float)p.duration;
-        if (Slider(id, a1, L"Длительность", Ms, &a.duration, 60, 1500, 10, def)) both("_duration", a.duration);
+        if (Slider(id, a1, a.style == warp::PORTAL ? L"Засасывание" : L"Длительность", Ms, &a.duration, 60, 1500, 10, def)) both("_duration", a.duration);
         if (a.style >= 0 && a.style != warp::SHRINK) {
-            if (Slider(id + 1, a2, a.style == warp::GENIE ? L"Плавность горлышка" : L"Сила эффекта", Pct, &a.amount, 0, 2, .05f, 1)) both("_amount", a.amount);
+            if (Slider(id + 1, a2, a.style == warp::GENIE ? L"Плавность горлышка" : a.style == warp::PORTAL ? L"Закрученность" : L"Сила эффекта", Pct, &a.amount, 0, 2, .05f, 1)) both("_amount", a.amount);
         } else if (t < MINIMIZE) {
             bool o = t == OPEN;
             if (Slider(id + 2, a2, o ? L"Начальный размер" : L"Конечный размер", Pct, &a.scale, .3f, 1.5f, .01f, o ? .9f : .94f)) SetF(A, n + "_scale", a.scale);
             if (Slider(id + 3, b1, o ? L"Проявление" : L"Растворение", Ms, &a.fade, 0, 800, 10, o ? 170.f : 150.f)) SetF(A, n + "_fade", a.fade);
             if (Slider(id + 4, b2, o ? L"Начальная видимость" : L"Конечная видимость", Pct, &a.opacity, 0, 1, .05f, 0)) SetF(A, n + "_opacity", a.opacity);
+        }
+        if (a.style == warp::PORTAL) {
+            float hold = PortalHold();
+            if (Slider(id + 5, b1, L"Портал висит", [](float v) { wchar_t b[16]; swprintf_s(b, L"%.1f с", v / 1000); return std::wstring(b); }, &hold, 0, 10000, 100, (float)kPortalHold)) SetF(A, "portal_hold", hold);
+            static const UINT sw[] = { kPortalColor, 0x9B5CFF, 0xFF4F9A, 0xFF7A2E, 0xFFC93C, 0x3DDC84, 0x2BD4E8, 0xE8ECF5 };
+            UINT now = PortalColor();
+            Text(L"Цвет", RectF(b2.left, b2.top, b2.right, b2.top + 18), g_body, T.text);
+            float step = std::min(30.f, (b2.right - b2.left) / 8);
+            for (int i = 0; i < 8; i++) {
+                Point c = Point2F(b2.left + 12 + i * step, b2.top + 33);
+                Rect q = RectF(c.x - step / 2, c.y - 14, c.x + step / 2, c.y + 14);
+                if (Click(1420 + i, q)) { char b[16]; sprintf_s(b, "#%06X", sw[i]); SetS(A, "portal_color", b); }
+                float on = Ease(1420 + i, now == sw[i] ? 1.f : 0.f), k = 10 + Hover(1420 + i, q) * 1.5f - on * 3;
+                g_rt->FillEllipse(D2D1::Ellipse(c, k, k), Br(sw[i]));
+                if (on > 0) g_rt->DrawEllipse(D2D1::Ellipse(c, 11, 11), Br(sw[i], on), 2);
+            }
         }
         Text(L"Кривая движения", RectF(r - 166, cy, r, cy + 18), g_body, T.text);
         if (CurveEditor(id + 10, RectF(r - 166, cy + 24, r, cy + 150), a.curve)) SetCurve(n, a.curve);
@@ -432,6 +489,10 @@ static void OnTimer(UINT_PTR w) {
         }
         HANDLE e = OpenEventW(SYNCHRONIZE, FALSE, L"Local\\dwmx-mesh-styles-v1");
         if (e) CloseHandle(e);
+        HANDLE ps = OpenFileMappingW(FILE_MAP_READ, FALSE, DWMX_PORTAL_SECTION), ph = OpenMutexW(SYNCHRONIZE, FALSE, DWMX_PORTAL_HOST);
+        if (ps) CloseHandle(ps);
+        if (ph) CloseHandle(ph);
+        if ((ps != nullptr) != g_portal || (ph != nullptr) != g_portalHost) { g_portal = ps != nullptr; g_portalHost = ph != nullptr; g_busy = true; }
         if (on != g_engine || (e != nullptr) != g_styles) { g_engine = on; g_styles = e != nullptr; g_busy = true; }
         FILETIME t = Stamp();
         if (!g_dirty && !g_saveFailed && t.dwHighDateTime && CompareFileTime(&t, &g_stamp) != 0) { g_stamp = t; g_ini.Load(); g_busy = true; }   // edited elsewhere
@@ -488,6 +549,8 @@ static void Draw() {
     std::wstring warn;
     if (g_saveFailed) warn = L"Не получилось сохранить dwmx.ini, ошибка " + std::to_wstring(g_ini.error);
     else if (g_engine && !g_styles && g_page == 0 && (ReadAnim(MINIMIZE).style > 0 || ReadAnim(RESTORE).style > 0)) warn = L"Для этого стиля нужна новая версия dwmx. Пока играет обычная анимация.";
+    else if (g_engine && g_page == 0 && g_tab == CLOSE && ReadAnim(CLOSE).style == warp::PORTAL && (!g_portal || (!g_portalHost && GetTickCount64() - g_dirtyAt > 6000)))
+        warn = L"Для портала нужна новая версия dwmx: запусти свежий dwmx-setup.exe.";
     if (warn.empty()) return;
     Rect b = RectF(x, H - 42, r, H - 8);
     Fill(b, 10, 0xE0A030, .18f);

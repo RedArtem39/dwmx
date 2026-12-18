@@ -44,6 +44,7 @@ using Unhide_t = void(__fastcall*)(void* visual);
 using MatrixUpdate_t = HRESULT(__fastcall*)(void* matrix, const float* m3x2);
 using SetTransform_t = HRESULT(__fastcall*)(void* visualProxy, void* transform);
 using BackdropType_t = int(__fastcall*)(void* tlw);
+using Destructor_t = void(__fastcall*)(void* t3d);
 using SetClip_t = HRESULT(__fastcall*)(void* visualProxy, void* geometry);
 using CreateProxy_t = HRESULT(__fastcall*)(void* compositor, void** out);
 using MeshUpdate_t = HRESULT(__fastcall*)(void* mesh, void* unused, const P3* pos, const P2* uv, UINT count, const UINT* idx, UINT idxCount);
@@ -63,6 +64,8 @@ CviUpdate_t o_CviUpdate;
 SetClip_t o_SetClip;
 OffsetUpdated_t o_OffsetUpdated;
 ValidateVisual_t o_ValidateVisual;
+Destructor_t o_Destructor;
+PortalSink g_portal;
 
 volatile bool g_on;
 GenieConfig g_cfg;
@@ -70,7 +73,7 @@ SRWLOCK g_cfgLock = SRWLOCK_INIT;
 thread_local void* t_lastT3d;     // set by EnsureSecondaryWindowRepresentation, consumed by GetAnimationIds
 thread_local void* t_ensure;      // CTopLevelWindow3D inside EnsureRenderData
 
-enum { ANIM_MINIMIZE = 3, ANIM_RESTORE = 5, ANIM_MOVE_START = 10, ANIM_MOVE_END = 11 };
+enum { ANIM_MINIMIZE = 3, ANIM_RESTORE = 5, ANIM_CLOSE = 6, ANIM_MOVE_START = 10, ANIM_MOVE_END = 11 };
 enum { KIND_GENIE = 0, KIND_WOBBLE = 1 };
 struct Wobble : warp::Jelly {
     bool haveLT = false;
@@ -112,6 +115,7 @@ struct Warp {
     void* group = nullptr;         // CGeometry2dGroupProxy*
     bool drawn = false;            // our DrawMesh2D is in the render data
     double opacity = 1;
+    RECT window{};                 // close: where the window was
 };
 std::unordered_map<void*, Warp> g_warps;      // CTopLevelWindow3D* -> state (DWM UI thread only)
 std::unordered_map<void*, RectF> g_cviRects;  // CCachedVisualImageProxy* -> image rect
@@ -314,7 +318,7 @@ HRESULT EnsureMesh(Warp& w) {
 }
 
 HRESULT PushMesh(Warp& w, const RECT& button, float p, const GenieConfig& c) {
-    w.opacity = BuildGrid(c.grid, w, button, p);
+    w.opacity = BuildGrid(w.style == warp::PORTAL ? max(c.grid, 32) : c.grid, w, button, p);   // the twist needs a finer mesh
     return ((MeshUpdate_t)S.MeshGeometry2dUpdate)(w.mesh, nullptr, g_pos.data(), g_uv.data(), (UINT)g_pos.size(), g_idx.data(), (UINT)g_idx.size());
 }
 
@@ -342,11 +346,11 @@ HRESULT __fastcall Hk_GetAnimationIds(void* unused, int type, int* sb, int* tgt)
         }
         if (it != g_warps.end()) { EndWarp(t3d, it->second); g_warps.erase(it); }
         bool wobble = type == ANIM_MOVE_START && c.wobbly && t3d == g_wobblePending;
-        if (!wobble && !(type == ANIM_MINIMIZE && c.minimize.enabled) && !(type == ANIM_RESTORE && c.restore.enabled)) return hr;
+        if (!wobble && !(type == ANIM_MINIMIZE && c.minimize.enabled) && !(type == ANIM_RESTORE && c.restore.enabled) && !(type == ANIM_CLOSE && c.close.enabled)) return hr;
         Warp w;
         w.type = type;
         QueryPerformanceCounter(&w.t0);
-        const MeshAnim& m = type == ANIM_MINIMIZE ? c.minimize : c.restore;
+        const MeshAnim& m = type == ANIM_MINIMIZE ? c.minimize : type == ANIM_CLOSE ? c.close : c.restore;
         w.duration = m.duration; w.style = m.style; w.amount = m.amount;
         memcpy(w.curve, m.curve, sizeof w.curve);
         if (wobble) {
@@ -363,6 +367,14 @@ HRESULT __fastcall Hk_GetAnimationIds(void* unused, int type, int* sb, int* tgt)
             w.wob.real = c.wobblyRealGlass && HasGlass(t3d, w.hwnd);
             w.wob.live = !w.wob.real && c.wobblyLiveBlur && HasGlass(t3d, w.hwnd);
             if (c.log) Log(L"wobble %s hwnd=%p", w.wob.real ? L"real window (glass)" : w.wob.live ? L"mesh, live blur" : L"mesh", w.hwnd);
+        }
+        if (type == ANIM_CLOSE) {
+            char* wd = *(char**)((char*)t3d + 0x120);
+            if (!wd) return hr;
+            memcpy(&w.window, wd + 0x30, sizeof w.window);      // the HWND may already be gone
+            if (w.window.right <= w.window.left || w.window.bottom <= w.window.top) return hr;
+            if (c.log) Log(L"portal %p window=%d,%d,%d,%d", t3d, w.window.left, w.window.top, w.window.right, w.window.bottom);
+            if (g_portal) g_portal(w.window, w.duration, c.portalHold, c.portalColor);
         }
         g_warps[t3d] = w;
         if (!(c.test & 128)) ((ClearInstructions_t)S.ClearInstructions)(t3d);   // rebuild: our DrawMesh2D replaces the DrawBitmap
@@ -502,9 +514,13 @@ void __fastcall Hk_CreateTransformMatrix(void* t3d, M4* out, Vec3* pivot, Vec3* 
         GenieConfig c = Cfg();
         if (c.test & 16) o_CreateTransformMatrix(t3d, out, pivot, rot, tr, origin, scale); else *out = w.rest;
         RECT button = *(RECT*)((char*)t3d + 0x100);
+        if (w.type == ANIM_CLOSE) {                             // falls into its own middle
+            POINT m{ (w.window.left + w.window.right) / 2, (w.window.top + w.window.bottom) / 2 };
+            button = { m.x - 1, m.y - 1, m.x + 1, m.y + 1 };
+        }
         float t = (float)(NowMs(w.t0) / max(w.duration, 1ul));
         t = warp::Bezier(w.curve, t);
-        float p = w.type == ANIM_MINIMIZE ? t : 1 - t;
+        float p = w.type != ANIM_RESTORE ? t : 1 - t;
         if (c.test) p = 0;
         HRESULT hr = PushMesh(w, button, p, c);
         if (FAILED(hr)) Log(L"genie mesh update hr=%08X", hr);
@@ -635,6 +651,22 @@ HRESULT __fastcall Hk_ValidateVisual(void* t3d) {
     return hr;
 }
 
+// A window object goes away. Its address gets reused, and a leftover entry would put the finished animation's opacity
+// (invisible) on an unrelated new window.
+void __fastcall Hk_Destructor(void* t3d) {
+    __try {
+        auto it = g_warps.find(t3d);
+        if (it != g_warps.end()) {
+            Warp& w = it->second;
+            if (w.wob.registered) { ((GlobalTime_t)S.UnregisterGlobalTime)(t3d); w.wob.registered = false; }
+            Rel(w.wob.image); Rel(w.wob.root); Rel(w.wob.matrix); Rel(w.group); Rel(w.mesh);
+            g_warps.erase(it);
+        }
+        g_lastRect.erase(t3d);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log(L"genie destructor faulted; disabled"); g_on = false; }
+    o_Destructor(t3d);
+}
+
 HRESULT __fastcall Hk_SetClip(void* proxy, void* geometry) {
     if (g_on && geometry && !(Cfg().test & 64)) {
         for (auto& [t3d, w] : g_warps)
@@ -645,8 +677,9 @@ HRESULT __fastcall Hk_SetClip(void* proxy, void* geometry) {
 
 } // namespace
 
-bool GenieStart(const GenieSyms& syms, GenieHook hook) {
+bool GenieStart(const GenieSyms& syms, GenieHook hook, PortalSink portal) {
     S = syms;
+    g_portal = portal;
     for (void** p = (void**)&S; p < (void**)(&S + 1); p++) if (!*p) { Log(L"genie: symbols incomplete (#%d)", (int)(p - (void**)&S)); return false; }
     // Debug: [animations] genie_nohook = bitmask of hooks to leave out.
     wchar_t ini[MAX_PATH]; ExpandEnvironmentStringsW(L"%ProgramData%\\dwmx\\dwmx.ini", ini, MAX_PATH);
@@ -662,6 +695,7 @@ bool GenieStart(const GenieSyms& syms, GenieHook hook) {
         { S.SetClip, (void*)Hk_SetClip, (void**)&o_SetClip, L"SetClip" },
         { S.OnOffsetUpdated, (void*)Hk_OffsetUpdated, (void**)&o_OffsetUpdated, L"OnOffsetUpdated" },
         { S.ValidateVisual, (void*)Hk_ValidateVisual, (void**)&o_ValidateVisual, L"ValidateVisual" },
+        { S.Destructor, (void*)Hk_Destructor, (void**)&o_Destructor, L"~CTopLevelWindow3D" },
     };
     bool ok = true;
     for (int i = 0; i < (int)(sizeof(hs) / sizeof(hs[0])); i++) {

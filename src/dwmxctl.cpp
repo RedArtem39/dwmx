@@ -8,8 +8,10 @@
 //   dwmxctl guard N   dev safety net: for N seconds, kill dwm.exe if it stops presenting for 4 s (Windows restarts it
 //                     clean, without dwmx). Returns once the detached guard is running. Log: guard.log
 //   dwmxctl guardtest freeze dwm.exe for at most 12 s to prove that the guard works
+//   dwmxctl portal    draws the portals of [animations] close = portal; started by the agent when that is on
 //   dwmxctl watch     autostart agent (built windowless as dwmxd.exe): loads the engine into every new dwm.exe of
 //                     this session, refreshes symbols after Windows updates, backs off if DWM keeps crashing
+#include "portal.h"
 #include <windows.h>
 #include <tlhelp32.h>
 #include <dbghelp.h>
@@ -152,7 +154,7 @@ static int Symbols() {
         { L"CAcrylicSystemBackdropVisual::GetActiveBrush" }, { L"CMicaSystemBackdropVisual::GetActiveBrush" },
         { L"CLightMicaSystemBackdropVisual::GetActiveBrush" }, { L"CTopLevelWindow::GetEffectiveSystemBackdropType" },
         { L"CSystemBackdropVisual::SetState" },
-        { L"CTopLevelWindow3D::CreateTransformMatrix" }, { L"CTopLevelWindow3D::EnsureSecondaryWindowRepresentation" }, { L"CTopLevelWindow3D::GetAnimationIds" }, { L"CTopLevelWindow3D::ConvertTimingFunctionToInterpolationParameters" }, { L"CVisual::SendSetOpacity" }, { L"CTopLevelWindow3D::EnsureRenderData" }, { L"CDrawBitmapInstruction::Create" }, { L"CCachedVisualImageProxy::Update" }, { L"CVisualProxy::SetClip" }, { L"CTopLevelWindow3D::OnOffsetUpdated" }, { L"CTopLevelWindow3D::StartAnimation" }, { L"CTopLevelWindow3D::ValidateVisual" }, { L"CDesktopManager::RegisterForGlobalTimeChangeNotification" }, { L"CDesktopManager::UnregisterForGlobalTimeChangeNotification" }, { L"CTopLevelWindow::ShowWindow" }, { L"CCompositor::CreateMeshGeometry2dProxy" }, { L"CMeshGeometry2dProxy::Update" }, { L"CCompositor::CreateGeometry2dGroupProxy" }, { L"CGeometry2dGroupProxy::Update" }, { L"CDrawMesh2DInstruction::Create" }, { L"CRenderDataVisual::ClearInstructions" }, { L"CBaseObject::Release" }, { L"CTopLevelWindow3D::StopAnimation" }, { L"CVisual::Unhide" }, { L"CCompositor::CreateMatrixTransformProxy" }, { L"CMatrixTransformProxy::Update" }, { L"CVisualProxy::SetTransform" },
+        { L"CTopLevelWindow3D::CreateTransformMatrix" }, { L"CTopLevelWindow3D::EnsureSecondaryWindowRepresentation" }, { L"CTopLevelWindow3D::GetAnimationIds" }, { L"CTopLevelWindow3D::~CTopLevelWindow3D" }, { L"CTopLevelWindow3D::ConvertTimingFunctionToInterpolationParameters" }, { L"CVisual::SendSetOpacity" }, { L"CTopLevelWindow3D::EnsureRenderData" }, { L"CDrawBitmapInstruction::Create" }, { L"CCachedVisualImageProxy::Update" }, { L"CVisualProxy::SetClip" }, { L"CTopLevelWindow3D::OnOffsetUpdated" }, { L"CTopLevelWindow3D::StartAnimation" }, { L"CTopLevelWindow3D::ValidateVisual" }, { L"CDesktopManager::RegisterForGlobalTimeChangeNotification" }, { L"CDesktopManager::UnregisterForGlobalTimeChangeNotification" }, { L"CTopLevelWindow::ShowWindow" }, { L"CCompositor::CreateMeshGeometry2dProxy" }, { L"CMeshGeometry2dProxy::Update" }, { L"CCompositor::CreateGeometry2dGroupProxy" }, { L"CGeometry2dGroupProxy::Update" }, { L"CDrawMesh2DInstruction::Create" }, { L"CRenderDataVisual::ClearInstructions" }, { L"CBaseObject::Release" }, { L"CTopLevelWindow3D::StopAnimation" }, { L"CVisual::Unhide" }, { L"CCompositor::CreateMatrixTransformProxy" }, { L"CMatrixTransformProxy::Update" }, { L"CVisualProxy::SetTransform" },
     };
     std::vector<Want> core = {
         { L"CExternalEffectGraph::Render" }, { L"CBlurRenderingGraph::`vftable'" },
@@ -331,6 +333,17 @@ static void WatchLog(const wchar_t* fmt, ...) {
 // A uDWM build where loading the engine crashed DWM twice is skipped until the next Windows update or reinstall.
 static std::wstring StatePath() { return DataDir() + L"\\watch.ini"; }
 
+static bool SpawnDetached(const std::wstring& args);
+// The portals live in their own process: whatever happens there, the agent and DWM go on.
+static void KeepPortalHost() {
+    static ULONGLONG next;
+    ULONGLONG now = GetTickCount64();
+    if (now < next || !PortalWanted()) return;
+    if (HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, DWMX_PORTAL_HOST)) { CloseHandle(m); return; }
+    next = now + 15000;
+    SpawnDetached(L"portal");
+}
+
 static int Watch() {
     HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\dwmx-watch");
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
@@ -341,6 +354,7 @@ static int Watch() {
     WatchLog(L"watch started%s", debug ? L"" : L" (no debug privilege: not elevated?)");
     int noDwm = 0;
     for (;; Sleep(2000)) {
+        KeepPortalHost();
         DWORD pid = DwmPid();
         if (!pid) { if (++noDwm == 15) WatchLog(L"no dwm.exe found in this session"); continue; }
         noDwm = 0;
@@ -470,6 +484,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"stop") return Stop();
     if (cmd == L"status") return Status();
     if (cmd == L"watch") return Watch();
+    if (cmd == L"portal") return PortalHost(argc > 2 && !wcscmp(argv[2], L"test"));   // test: whatever the settings say
     if (cmd == L"guard") return Guard(argc > 2 ? _wtoi(argv[2]) : 600);
     if (cmd == L"guardrun") return GuardRun(argc > 2 ? _wtoi(argv[2]) : 600, argc > 3);
     if (cmd == L"guardtest") return GuardTest();

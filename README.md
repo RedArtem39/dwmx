@@ -11,6 +11,7 @@ code, so the effects apply to real windows of every program. The same DLL is als
 
 - **Wobbly windows**: windows bend like jelly while you drag them, and their blur stays live.
 - **Genie** minimize and restore and five more styles (shrink, swirl, wave, squash, fall), plus custom open and close animations.
+- **Portal** close: the window is twisted into a portal that stays in its place for two seconds, then collapses.
 - **Dual Kawase blur** in place of the stock blur in Acrylic and Mica.
 - **Own glass material** (blur, tint, luminosity, grain) for windows with a system backdrop.
 - **Corners, borders and shadows**, globally or per program.
@@ -72,6 +73,7 @@ restore = genie
 minimize_duration = 520       ; ms; also open_, close_, restore_
 minimize_amount = 1           ; strength of the style, 0..2; also restore_
 open_curve = 0.16, 1, 0.3, 1  ; cubic bezier; also close_, minimize_, restore_
+; close = portal              ; with portal_hold = 2000 (ms) and portal_color = #4F8DFF
 wobbly = on
 speed = 1                     ; multiplies every animation duration
 
