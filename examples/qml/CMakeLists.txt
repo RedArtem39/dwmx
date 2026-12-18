@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.21)
+project(KawaseDemo CXX)
+set(CMAKE_CXX_STANDARD 20)
+find_package(Qt6 REQUIRED COMPONENTS Quick)
+qt_standard_project_setup(REQUIRES 6.5)
+set(DWMX ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+
+qt_add_executable(kawasedemo WIN32 main.cpp)
+qt_add_qml_module(kawasedemo URI KawaseDemo QML_FILES Main.qml SOURCES kawaseblur.h)
+target_include_directories(kawasedemo PRIVATE ${DWMX}/include ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(kawasedemo PRIVATE Qt6::Quick dwmapi user32 gdi32)
+add_custom_command(TARGET kawasedemo POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different ${DWMX}/out/dwmx.dll $<TARGET_FILE_DIR:kawasedemo>)
