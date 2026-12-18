@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // dwmx-setup.exe - dwmx's own installer. Everything it installs is embedded as RCDATA resources.
 //   dwmx-setup.exe              install / reinstall / remove (window)
 //   dwmx-setup.exe /uninstall   opened from "Apps" in Settings: straight to the remove screen

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // dwmx glass material. Effect graph (all on DWM's own compositor, sampled from what is behind the window):
 //
 //   backdrop -> GaussianBlur(quality, hard edges) -> Saturation -> luminosity lift (ColorMatrix)

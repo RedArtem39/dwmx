@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // dwmx.h - public API of dwmx.dll. Mirrors dwmapi: DwmxSetWindowAttribute(hwnd, attr, &value, sizeof value).
 // Link dwmx.lib or LoadLibrary("dwmx.dll"). Works only while the dwmx engine is loaded into dwm.exe
 // (DwmxIsEngineRunning). Any window of any process may be targeted, like DwmSetWindowAttribute on your own.

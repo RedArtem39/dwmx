@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Client side of dwmx.dll: the dwmapi-style exports. Used from any process.
 #define DWMX_BUILD
 #include "shared.h"

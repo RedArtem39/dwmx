@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 # glass_ab.py [explorer]: stripe contrast through a new Terminal (or Explorer) window, rest vs wobble, glass mode off/on
 import ctypes,subprocess,time,os,re,sys
 EXP='explorer' in sys.argv

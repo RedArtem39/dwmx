@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // symdump <module.dll> [mask]  - lists symbols (RVA, size, name) via Microsoft symbol server.
 #include <windows.h>
 #include <dbghelp.h>

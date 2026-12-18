@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // dwmxctl - installs dwmx.dll and loads/unloads it in dwm.exe. Needs an elevated prompt.
 //   dwmxctl install   copy dwmx.dll + default dwmx.ini to %ProgramData%\dwmx, resolve symbols
 //   dwmxctl symbols   (re)resolve uDWM symbols for the current Windows build

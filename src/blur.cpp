@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Dual Kawase blur for dwmcore.
 //
 // dwmcore blurs every backdrop (acrylic, Mica, blur brushes) with a CBlurRenderingGraph: one draw that shrinks the

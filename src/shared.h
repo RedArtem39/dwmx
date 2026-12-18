@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Shared memory between API clients (any process) and the engine inside dwm.exe.
 #pragma once
 #include <windows.h>

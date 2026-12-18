@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Window mesh warping inside DWM (genie minimize/restore; the base for wobbly windows).
 //
 // uDWM draws an animating window through CTopLevelWindow3D: its render data is

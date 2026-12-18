@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 # dis.py <dll> <symsfile> <name-or-rva> [maxinsn]  - disassemble a function, annotating calls with symbol names
 import sys, struct, capstone, re
 dll, symf, key = sys.argv[1], sys.argv[2], sys.argv[3]

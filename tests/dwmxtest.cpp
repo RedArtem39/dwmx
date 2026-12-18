@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 #include <thread>
 #include <vector>
 // dwmxtest - exercises the API on a hidden-from-input test window.

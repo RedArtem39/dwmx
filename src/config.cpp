@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // dwmx.ini reader.
 //   [global]                 applies to every window
 //   [app:notepad.exe]        overrides for one program

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 # xref.py <dll> <symsfile> <name|rva>  - direct call/jmp sites (E8/E9 rel32) to a function, with the containing function
 import sys, struct, re, bisect
 dll, symf, key = sys.argv[1:4]

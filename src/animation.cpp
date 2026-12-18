@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Window animations. uDWM reads every open/close/minimize/... storyboard from the theme on each animation start
 // (GetThemeAnimationProperty / GetThemeAnimationTransform / GetThemeTimingFunction, classes "Animations" and
 // "TimingFunction"). We patch those three imports of uDWM.dll and rewrite what it gets back.

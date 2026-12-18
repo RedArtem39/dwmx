@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // shot <out.bmp> x y w h  - capture a screen rectangle (dev tool for checking what DWM draws)
 #include <windows.h>
 #include <cstdio>

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Engine side of dwmx.dll: runs inside dwm.exe, hooks uDWM.dll.
 #define DWMX_BUILD
 #include "engine.h"
