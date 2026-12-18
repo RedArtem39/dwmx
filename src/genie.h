@@ -13,7 +13,7 @@ struct GenieConfig {
     float wobblyStiffness = 260;   // springs between neighbouring control points
     float wobblyRestore = 35;      // pull of every point back to the window shape
     float wobblyDamping = 9;       // velocity damping per second
-    bool wobblyRealGlass = true;   // windows with blur: move the real window (stretch and lean, no bending), blur stays DWM's own
+    bool wobblyRealGlass = false;  // windows with blur: move the real window (stretch and lean, no bending), blur stays DWM's own
 };
 
 struct GenieSyms {

@@ -385,7 +385,7 @@ DWORD WINAPI Worker(void*) {
             GetPrivateProfileStringW(L"animations", L"wobbly_stiffness", L"260", fv, 32, ini); gc.wobblyStiffness = (float)_wtof(fv);
             GetPrivateProfileStringW(L"animations", L"wobbly_restore", L"35", fv, 32, ini); gc.wobblyRestore = (float)_wtof(fv);
             GetPrivateProfileStringW(L"animations", L"wobbly_damping", L"9", fv, 32, ini); gc.wobblyDamping = (float)_wtof(fv);
-            gc.wobblyRealGlass = GetPrivateProfileIntW(L"animations", L"wobbly_real_glass", 1, ini) != 0;
+            gc.wobblyRealGlass = GetPrivateProfileIntW(L"animations", L"wobbly_real_glass", 0, ini) != 0;
             GenieSetConfig(gc);
             BlurConfig bc;
             wchar_t bv[32]; GetPrivateProfileStringW(L"blur", L"kawase", L"on", bv, 32, ini);
