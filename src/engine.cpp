@@ -385,8 +385,6 @@ DWORD WINAPI Worker(void*) {
             GetPrivateProfileStringW(L"animations", L"wobbly_stiffness", L"260", fv, 32, ini); gc.wobblyStiffness = (float)_wtof(fv);
             GetPrivateProfileStringW(L"animations", L"wobbly_restore", L"35", fv, 32, ini); gc.wobblyRestore = (float)_wtof(fv);
             GetPrivateProfileStringW(L"animations", L"wobbly_damping", L"9", fv, 32, ini); gc.wobblyDamping = (float)_wtof(fv);
-            gc.wobblyLiveBackdrop = GetPrivateProfileIntW(L"animations", L"wobbly_live_backdrop", 1, ini) != 0;
-            GetPrivateProfileStringW(L"animations", L"wobbly_ghost", L"0.004", fv, 32, ini); gc.wobblyGhost = (float)_wtof(fv);
             GenieSetConfig(gc);
             BlurConfig bc;
             wchar_t bv[32]; GetPrivateProfileStringW(L"blur", L"kawase", L"on", bv, 32, ini);
@@ -537,7 +535,6 @@ bool EngineStart(HMODULE self) {
             Sym(udwm, sect, ini, L"CRenderDataVisual::ClearInstructions"),
             Sym(udwm, sect, ini, L"CBaseObject::Release"),
             Sym(udwm, sect, ini, L"CTopLevelWindow3D::StopAnimation"),
-            Sym(udwm, sect, ini, L"CVisual::Unhide"),
             S.DesktopManagerInstance, S.DwmInstanceLock };
         if (MH_STATUS st = MH_OK; GenieStart(gs, [](void* t, void* d, void** o, const wchar_t* n) { return Hook(t, d, o, n) && MH_EnableHook(t) == MH_OK; })) Log(L"genie ready");
         else { (void)st; Log(L"genie unavailable"); }
