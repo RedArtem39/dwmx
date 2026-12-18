@@ -35,6 +35,7 @@ using ValidateVisual_t = HRESULT(__fastcall*)(void* t3d);
 using GlobalTime_t = HRESULT(__fastcall*)(void* visual);
 using TlwShowWindow_t = HRESULT(__fastcall*)(void* tlw, bool show);
 using StopAnimation_t = HRESULT(__fastcall*)(void* t3d);
+using Unhide_t = void(__fastcall*)(void* visual);
 using SetClip_t = HRESULT(__fastcall*)(void* visualProxy, void* geometry);
 using CreateProxy_t = HRESULT(__fastcall*)(void* compositor, void** out);
 using MeshUpdate_t = HRESULT(__fastcall*)(void* mesh, void* unused, const P3* pos, const P2* uv, UINT count, const UINT* idx, UINT idxCount);
@@ -79,6 +80,7 @@ struct Wobble {
     bool haveOrigin = false, loggedOrigin = false;
     bool stopNow = false;          // resized: stop DWM's move animation on the next validate
     float ox = 0, oy = 0;
+    char* liveTlw = nullptr;       // CTopLevelWindow kept shown (ghost opacity) for a live backdrop
     float liftX = 0, liftY = 0;    // DWM's move-storyboard translation baked into the matrix          // CVI texel (0,0) relative to DWM's matrix origin, from DWM's own window rect
 };
 
@@ -266,6 +268,11 @@ void EndWarp(void* t3d, Warp& w) {
     // We may have sent our own opacity to this visual (genie fade, wobble hand-off); DWM only re-sends when its
     // stored value changes, so put DWM's value back or the next animation of this window would be invisible.
     if (w.kind == KIND_GENIE && w.drawn) o_SendSetOpacity(t3d, *(double*)((char*)t3d + 0x78));
+    if (w.kind == KIND_WOBBLE && w.wob.liveTlw) {
+        // Live backdrop: give the real window DWM's own opacity back (DWM has shown it again by now).
+        char* tlw = w.wob.liveTlw; w.wob.liveTlw = nullptr;
+        if (char* wd = *(char**)((char*)t3d + 0x120); wd && *(char**)(wd + 0x1b8) == tlw) o_SendSetOpacity(tlw, *(double*)(tlw + 0x78));
+    }
     Rel(w.group); Rel(w.mesh);
 }
 
@@ -475,6 +482,8 @@ void __fastcall Hk_CreateTransformMatrix(void* t3d, M4* out, Vec3* pivot, Vec3* 
 HRESULT __fastcall Hk_SendSetOpacity(void* visual, double opacity) {
     auto it = g_on ? g_warps.find(visual) : g_warps.end();
     if (it != g_warps.end() && it->second.drawn && it->second.kind == KIND_GENIE && !(Cfg().test & 32)) opacity = it->second.opacity;
+    if (g_on && it == g_warps.end())
+        for (auto& [t3d, w] : g_warps) if (w.kind == KIND_WOBBLE && w.wob.liveTlw == visual) { opacity = Cfg().wobblyGhost; break; }
     return o_SendSetOpacity(visual, opacity);
 }
 
@@ -553,6 +562,25 @@ HRESULT __fastcall Hk_OffsetUpdated(void* t3d, bool flag) {
     return hr;
 }
 
+// Live backdrop under the jelly. For the animation DWM hides the real window (CTopLevelWindow::ShowWindow(false):
+// CVisual::Hide + bit 0 of +0xc8) and draws a cached image of it on our mesh. A system backdrop (Mica, Acrylic)
+// inside that image comes from a snapshot dwmcore refreshes only while it draws the real window on the desktop, so
+// it freezes. We undo just the visibility part of that hide - the same Unhide and bit DWM's own ShowWindow(true)
+// uses, so DWM's bookkeeping stays exact - and give the real window a ghost opacity instead: dwmcore keeps drawing
+// it, the snapshot stays live, nothing visible changes. DWM shows the window again at the end of the animation;
+// EndWarp then restores its opacity. UI-thread state only: no dwmcore hooks, no locks.
+void KeepBackdropLive(void* t3d, Warp& w) {
+    GenieConfig c = Cfg();
+    if (!c.wobblyLiveBackdrop) return;
+    char* wd = *(char**)((char*)t3d + 0x120);
+    char* tlw = wd ? *(char**)(wd + 0x1b8) : nullptr;
+    if (!tlw || !(tlw[0xc8] & 1) || *(int*)(tlw + 0x28) <= 0) return;   // not hidden by ShowWindow(false)
+    if (!w.wob.liveTlw) { w.wob.liveTlw = tlw; o_SendSetOpacity(tlw, c.wobblyGhost); }
+    ((Unhide_t)S.VisualUnhide)(tlw);
+    tlw[0xc8] &= ~1;
+    if (c.log) { static int n; if (n++ % 30 == 0) Log(L"wobble live backdrop %p tlw=%p", t3d, tlw); }
+}
+
 // Per frame for a window on DWM's frame timer. The move animation (type 10) has a hard-coded ~250 ms timeline in
 // DWM; while the window wobbles we keep that timeline from completing, so DWM keeps the window on our mesh and
 // keeps calling UpdateAnimatedResources. Once settled we let it complete and DWM ends the animation itself.
@@ -580,7 +608,7 @@ HRESULT __fastcall Hk_ValidateVisual(void* t3d) {
             if (Cfg().log) Log(L"wobble done %p", t3d);
             EndWarp(t3d, it->second);
             g_warps.erase(it);
-        }
+        } else if (it != g_warps.end() && it->second.kind == KIND_WOBBLE) KeepBackdropLive(t3d, it->second);
     } __except (EXCEPTION_EXECUTE_HANDLER) { Log(L"wobble validate faulted; disabled"); g_on = false; }
     return hr;
 }
