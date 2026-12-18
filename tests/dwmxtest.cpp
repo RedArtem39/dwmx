@@ -274,6 +274,13 @@ static int WobbleShot() {
     BOOL dark = TRUE; DwmSetWindowAttribute(fg, 20, &dark, sizeof dark);
     int sbt = 3; DwmSetWindowAttribute(fg, 38, &sbt, sizeof sbt);
     MARGINS mg{ -1, -1, -1, -1 }; if (!opaque) DwmExtendFrameIntoClientArea(fg, &mg);
+    // DWMX_WOBBLE_HWND: test an existing window of another program (its own acrylic) instead of ours.
+    wchar_t ext[32]{}; GetEnvironmentVariableW(L"DWMX_WOBBLE_HWND", ext, 32);
+    if (HWND e = (HWND)(INT_PTR)_wtoi64(ext); e && IsWindow(e)) {
+        DestroyWindow(fg); fg = e;
+        ShowWindow(bg, SW_SHOWNOACTIVATE);
+        SetWindowPos(fg, HWND_TOPMOST, 660, 320, 560, 400, SWP_NOACTIVATE);
+    }
     ShowWindow(bg, SW_SHOWNOACTIVATE); ShowWindow(fg, SW_SHOWNOACTIVATE);
     auto pump = [](DWORD ms) { DWORD end = GetTickCount() + ms; while (GetTickCount() < end) { MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(2); } };
     pump(1000);
