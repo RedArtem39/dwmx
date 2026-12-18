@@ -399,6 +399,7 @@ DWORD WINAPI Worker(void*) {
             Log(L"config loaded: %zu app rules", g_config.apps.size());
             RefreshAll();
         }
+        BlurProbeTick();
         for (HWND h : SyncApi()) RefreshWindow(h);
         AcquireSRWLockExclusive(&g_stateLock);
         for (auto it = g_backdropOwner.begin(); it != g_backdropOwner.end();) it = IsWindow(it->second) ? std::next(it) : g_backdropOwner.erase(it);

@@ -10,6 +10,7 @@
 // from the full-resolution source: progressive 5-tap downsamples and 8-tap upsamples on dwmcore's own device, issued
 // in order on the same immediate context, in a private ID3DDeviceContextState so dwmcore's pipeline state is untouched.
 #include "blur.h"
+#include <intrin.h>
 #include <d3d11_1.h>
 #include <cmath>
 #include <cstdio>
@@ -392,7 +393,29 @@ HRESULT __fastcall Hk_Render(void* graph, void* dctx, void* src, void* dst) {
     return hr;
 }
 
+// Probe ([blur] probe = 1, read at load): counts where dwmcore gives up on a backdrop and uses transparent black.
+// Runs on the render thread: counters only, no locks, no logging.
+using Fallback_t = void(__fastcall*)(void*, void*, void*);
+Fallback_t o_Fallback;
+char* g_core;
+struct ProbeSlot { volatile LONG rva, hits; } g_probe[8];
+void __fastcall Hk_Fallback(void* a, void* scale, void* input) {
+    LONG rva = (LONG)((char*)_ReturnAddress() - g_core);
+    for (ProbeSlot& p : g_probe) {
+        LONG was = InterlockedCompareExchange(&p.rva, rva, 0);
+        if (was == 0 || was == rva) { InterlockedIncrement(&p.hits); break; }
+    }
+    o_Fallback(a, scale, input);
+}
+
 } // namespace
+
+// Engine worker thread.
+void BlurProbeTick() {
+    if (!o_Fallback) return;
+    for (ProbeSlot& p : g_probe)
+        if (LONG n = InterlockedExchange(&p.hits, 0)) Log(L"blur probe: no backdrop at dwmcore+%lx x%ld", p.rva, n);
+}
 
 bool BlurStart(const wchar_t* ini, BlurHook hook) {
     HMODULE core = GetModuleHandleW(L"dwmcore.dll");
@@ -419,6 +442,14 @@ bool BlurStart(const wchar_t* ini, BlurHook hook) {
     }
     if (!hook(S.Render, (void*)Hk_Render, (void**)&o_Render, L"ExternalEffectGraph::Render")) return false;
     g_on = true;
+    wchar_t cfg[MAX_PATH];
+    wcscpy_s(cfg, ini);
+    wcscpy_s(wcsrchr(cfg, L'\\') + 1, 16, L"dwmx.ini");
+    if (GetPrivateProfileIntW(L"blur", L"probe", 0, cfg)) {
+        g_core = (char*)core;
+        if (void* f = Sym(core, sect, ini, L"CDrawingContext::SetEffectInputToTransparentBlack"))
+            if (hook(f, (void*)Hk_Fallback, (void**)&o_Fallback, L"SetEffectInputToTransparentBlack")) Log(L"blur probe on");
+    }
     return true;
 }
 

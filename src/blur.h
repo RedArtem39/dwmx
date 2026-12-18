@@ -15,4 +15,5 @@ struct BlurConfig {
 
 bool BlurStart(const wchar_t* symbolsIni, BlurHook hook);
 void BlurSetConfig(const BlurConfig& c);
+void BlurProbeTick();
 void BlurStop();

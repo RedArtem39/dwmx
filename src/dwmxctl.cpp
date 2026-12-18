@@ -5,6 +5,9 @@
 //   dwmxctl start     load the engine into dwm.exe
 //   dwmxctl stop      unload it (stock DWM look comes back)
 //   dwmxctl status
+//   dwmxctl guard N   dev safety net: for N seconds, kill dwm.exe if it stops presenting for 4 s (Windows restarts it
+//                     clean, without dwmx). Returns once the detached guard is running. Log: guard.log
+//   dwmxctl guardtest freeze dwm.exe for at most 12 s to prove that the guard works
 //   dwmxctl watch     autostart agent (built windowless as dwmxd.exe): loads the engine into every new dwm.exe of
 //                     this session, refreshes symbols after Windows updates, backs off if DWM keeps crashing
 #include <windows.h>
@@ -13,6 +16,7 @@
 #include <aclapi.h>
 #include <sddl.h>
 #include <cstdio>
+#include <io.h>
 #include <cstdarg>
 #include <string>
 #include <vector>
@@ -152,6 +156,7 @@ static int Symbols() {
     };
     std::vector<Want> core = {
         { L"CExternalEffectGraph::Render" }, { L"CBlurRenderingGraph::`vftable'" },
+        { L"CDrawingContext::SetEffectInputToTransparentBlack" },
         { L"CDrawListBitmap::GetShaderResourceView" }, { L"CDrawingContext::FlushD2D" }, { L"CDrawListBitmap::GetSize" },
     };
     int missing = ResolveModule(h, dir, L"uDWM.dll", udwm) + ResolveModule(h, dir, L"dwmcore.dll", core);
@@ -368,6 +373,95 @@ static int Watch() {
     }
 }
 
+// ---- guard (development) ----
+static void GuardLog(const wchar_t* fmt, ...) {
+    FILE* f = _wfopen((DataDir() + L"\\guard.log").c_str(), L"a+, ccs=UTF-8");
+    if (!f) f = _fdopen(_dup(1), "w");   // not elevated: dry runs print instead
+    if (!f) return;
+    SYSTEMTIME t; GetLocalTime(&t);
+    fwprintf(f, L"%02d:%02d:%02d.%03d ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    va_list a; va_start(a, fmt); vfwprintf(f, fmt, a); va_end(a);
+    fputwc(L'\n', f); fclose(f);
+}
+
+static volatile LONG64 g_lastFlush;
+static DWORD WINAPI FlushLoop(void* fn) {
+    for (;;) {
+        // Returns after DWM's next frame, or with an error while DWM restarts. Never returns while DWM is hung.
+        if (FAILED(((HRESULT(WINAPI*)())fn)())) Sleep(50);
+        InterlockedExchange64(&g_lastFlush, (LONG64)GetTickCount64());
+    }
+}
+
+static int GuardRun(DWORD seconds, bool dry) {
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, L"dwmx-guard-ready");
+    EnableDebugPrivilege();
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    DWORD pid = DwmPid();
+    // Opened up front, so that nothing but TerminateProcess is left to do when DWM hangs.
+    HANDLE p = OpenProcess(dry ? PROCESS_QUERY_LIMITED_INFORMATION : PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+    if (!p && !dry) { GuardLog(L"cannot open dwm %lu: %lu", pid, GetLastError()); return 1; }
+    void* flush = (void*)GetProcAddress(LoadLibraryW(L"dwmapi.dll"), "DwmFlush");
+    InterlockedExchange64(&g_lastFlush, (LONG64)GetTickCount64());
+    CreateThread(nullptr, 0, FlushLoop, flush, 0, nullptr);
+    GuardLog(L"guarding dwm %lu for %lu s%s", pid, seconds, dry ? L" (dry)" : L"");
+    SetEvent(ready);
+    ULONGLONG end = GetTickCount64() + seconds * 1000ull;
+    LONG64 worst = 0;
+    int rc = 0;
+    while (GetTickCount64() < end) {
+        if (p && !dry && WaitForSingleObject(p, 100) == WAIT_OBJECT_0) { GuardLog(L"dwm %lu exited by itself", pid); rc = 3; break; }
+        if (dry) Sleep(100);
+        LONG64 gap = (LONG64)GetTickCount64() - g_lastFlush;
+        if (gap > worst) worst = gap;
+        if (!dry && gap > 4000) {
+            BOOL ok = TerminateProcess(p, 1);
+            GuardLog(L"HANG: no frame for %lld ms, dwm %lu killed: %d (%lu)", gap, pid, ok, ok ? 0 : GetLastError());
+            rc = 4; break;
+        }
+    }
+    GuardLog(L"guard ends, longest gap %lld ms", worst);
+    ResetEvent(ready);
+    return rc;
+}
+
+static bool SpawnDetached(const std::wstring& args) {
+    wchar_t self[MAX_PATH]; GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(self) + L"\" " + args;
+    STARTUPINFOW si{ sizeof si }; PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) return false;
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return true;
+}
+
+static int Guard(DWORD seconds) {
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, L"dwmx-guard-ready");
+    ResetEvent(ready);
+    if (!SpawnDetached(L"guardrun " + std::to_wstring(seconds)) || WaitForSingleObject(ready, 5000) != WAIT_OBJECT_0) {
+        wprintf(L"guard did NOT start\n"); return 1;
+    }
+    wprintf(L"guard running\n");
+    return 0;
+}
+
+static int GuardTest() {
+    EnableDebugPrivilege();
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    auto suspend = (LONG(NTAPI*)(HANDLE))GetProcAddress(nt, "NtSuspendProcess");
+    auto resume = (LONG(NTAPI*)(HANDLE))GetProcAddress(nt, "NtResumeProcess");
+    DWORD pid = DwmPid();
+    HANDLE p = OpenProcess(PROCESS_SUSPEND_RESUME | SYNCHRONIZE, FALSE, pid);
+    if (!p) { GuardLog(L"test: cannot open dwm"); return 1; }
+    GuardLog(L"test: freezing dwm %lu", pid);
+    suspend(p);
+    bool died = WaitForSingleObject(p, 12000) == WAIT_OBJECT_0;
+    if (!died) resume(p);
+    GuardLog(died ? L"test: dwm was killed, guard works" : L"test: guard FAILED, dwm resumed");
+    Sleep(2000);
+    GuardLog(L"test: dwm is now %lu", DwmPid());
+    return died ? 0 : 1;
+}
+
 int wmain(int argc, wchar_t** argv) {
     std::wstring cmd = argc > 1 ? argv[1] : L"";
     if (cmd == L"install") return Install();
@@ -376,6 +470,9 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"stop") return Stop();
     if (cmd == L"status") return Status();
     if (cmd == L"watch") return Watch();
+    if (cmd == L"guard") return Guard(argc > 2 ? _wtoi(argv[2]) : 600);
+    if (cmd == L"guardrun") return GuardRun(argc > 2 ? _wtoi(argv[2]) : 600, argc > 3);
+    if (cmd == L"guardtest") return GuardTest();
     wprintf(L"usage: dwmxctl install | symbols | start | stop | status | watch\n");
     return 2;
 }
