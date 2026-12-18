@@ -282,9 +282,15 @@ char* TlwOf(void* t3d) {
 bool HasGlass(void* t3d, HWND h) {
     char* tlw = TlwOf(t3d);
     if (!tlw || *(void**)(tlw + 0x38)) return false;               // DWM already transforms this window: leave that alone
-    if (((BackdropType_t)S.GetBackdropType)(tlw) > 1) return true;  // Mica, Acrylic, tabbed
-    if (*(void**)(tlw + 0x100)) return true;                       // CAccent: SetWindowCompositionAttribute blur
-    return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;   // composes itself (Terminal, WinUI): may hold its own acrylic
+    int set = *(int*)(*(char**)((char*)t3d + 0x120) + 0xcc);        // DWMWA_SYSTEMBACKDROP_TYPE as the app set it, 0 = auto
+    int type = ((BackdropType_t)S.GetBackdropType)(tlw);
+    void* accent = *(void**)(tlw + 0x100);                         // CAccent: SetWindowCompositionAttribute blur
+    LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if (Cfg().log) Log(L"wobble glass? hwnd=%p set=%d type=%d accent=%p ex=%08X", h, set, type, accent, (UINT)ex);
+    // Auto reports Mica (2) for every ordinary window with a frame: that is its title bar, not glass.
+    if (set > 1 || type > 2) return true;
+    if (accent) return true;
+    return (ex & WS_EX_NOREDIRECTIONBITMAP) != 0;                   // composes itself (Terminal, WinUI): may hold its own acrylic
 }
 
 // DWM hides the real window for the animation, again on every validate: undo the visibility part exactly the way its
