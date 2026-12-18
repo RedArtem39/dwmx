@@ -232,7 +232,14 @@ static int ShadowProbe() {
 // dwmxtest wobble: an acrylic window over a striped backdrop is "dragged" with SetWindowPos while it carries the
 // dwmx.testdrag property (the engine treats that as a move-size drag; the mouse is never touched). Prints, per
 // phase, how much of the stripes shows sharp through the window (blur) and the shadow profile to its right.
+static int g_flip = -1;   // DWMX_WOBBLE_FLIP: the backdrop is solid red (0) / blue (1), switched during the drag
 static LRESULT CALLBACK StripeProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_PAINT && g_flip >= 0) {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        RECT rc; GetClientRect(h, &rc);
+        HBRUSH b = CreateSolidBrush(g_flip ? RGB(30, 60, 230) : RGB(230, 40, 30)); FillRect(dc, &rc, b); DeleteObject(b);
+        EndPaint(h, &ps); return 0;
+    }
     if (m == WM_PAINT) {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
         RECT rc; GetClientRect(h, &rc);
@@ -255,6 +262,8 @@ static LRESULT CALLBACK CheckerProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 static int WobbleShot() {
     bool opaque = GetEnvironmentVariableW(L"DWMX_WOBBLE_OPAQUE", nullptr, 0) > 0;
+    bool flip = GetEnvironmentVariableW(L"DWMX_WOBBLE_FLIP", nullptr, 0) > 0;
+    if (flip) g_flip = 0;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     WNDCLASSW wc{};
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -315,6 +324,18 @@ static int WobbleShot() {
         }
         SetWindowPos(fg, nullptr, r.left + dx, r.top + (i < 30 ? i : 60 - i), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         pump(16);
+        if (flip) {
+            // Live backdrop check: the colour behind the window flips every 10 steps; through the glass the window's
+            // middle must follow (R>B on red, B>R on blue). A frozen backdrop keeps the colour of the drag start.
+            if (i % 10 == 0) { g_flip ^= 1; InvalidateRect(bg, nullptr, FALSE); UpdateWindow(bg); }
+            if (i % 10 == 6) {
+                int n = -1; for (int k = 0; k < 100 && n < 0; k++) n = dup.Frame(0, 0, 0);
+                RECT fb; DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof fb);
+                const BYTE* q = &dup.last[((fb.top + fb.bottom) / 2 - dup.oy) * dup.lastPitch + ((fb.left + fb.right) / 2 - dup.ox) * 4];
+                wprintf(L"  step %2d backdrop %-4s  glass R=%3d B=%3d  -> %s\n", i, g_flip ? L"blue" : L"red", q[2], q[0],
+                        (q[2] > q[0]) == !g_flip ? L"live" : L"FROZEN");
+            }
+        }
         if (i % 15 == 0) measure(L"drag");
     }
     pump(300); measure(L"hold");
