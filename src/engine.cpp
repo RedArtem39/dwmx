@@ -9,6 +9,7 @@
 #include "animation.h"
 #include "genie.h"
 #include "blur.h"
+#include "tile.h"
 #include "../third_party/minhook/include/MinHook.h"
 #include <d2d1.h>
 #include <psapi.h>
@@ -360,10 +361,14 @@ DWORD WINAPI Worker(void*) {
     HANDLE watch = FindFirstChangeNotificationW(g_dataDir, FALSE, FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME);
     FILETIME lastIni{};
     for (;;) {
-        HANDLE hs[3] = { g_stopEvent, g_event, watch };
-        DWORD w = WaitForMultipleObjects(watch != INVALID_HANDLE_VALUE ? 3 : 2, hs, FALSE, 2000);
+        HANDLE hs[4] = { g_stopEvent, g_event }; DWORD n = 2;
+        DWORD tile = TileEvent() ? n++ : MAXDWORD, file = watch != INVALID_HANDLE_VALUE ? n++ : MAXDWORD;
+        if (tile != MAXDWORD) hs[tile] = TileEvent();
+        if (file != MAXDWORD) hs[file] = watch;
+        DWORD w = WaitForMultipleObjects(n, hs, FALSE, 2000);
         if (w == WAIT_OBJECT_0) break;
-        if (w == WAIT_OBJECT_0 + 2) FindNextChangeNotification(watch);
+        if (tile != MAXDWORD && w == WAIT_OBJECT_0 + tile) { TileKick(); continue; }   // only this: it has a frame to catch
+        if (file != MAXDWORD && w == WAIT_OBJECT_0 + file) FindNextChangeNotification(watch);
         // config
         WIN32_FILE_ATTRIBUTE_DATA fa{};
         if (GetFileAttributesExW(ini, GetFileExInfoStandard, &fa) && CompareFileTime(&fa.ftLastWriteTime, &lastIni) != 0) {
@@ -511,6 +516,17 @@ bool CreateSharedState() {
     return true;
 }
 
+// The user's own programs only: unlike the API section, sandboxed apps have no business moving other windows around.
+bool StartTiling(const TileSyms& ts, TileHook hook) {
+    SECURITY_ATTRIBUTES sa{ sizeof sa };
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;OW)(A;;GA;;;S-1-5-90-0)(A;;GA;;;SY)(A;;GA;;;IU)", SDDL_REVISION_1, &sd, nullptr);
+    sa.lpSecurityDescriptor = sd;
+    bool ok = TileStart(ts, &sa, hook);
+    if (sd) LocalFree(sd);
+    return ok;
+}
+
 } // namespace
 
 
@@ -573,6 +589,15 @@ bool EngineStart(HMODULE self) {
             S.DesktopManagerInstance, S.DwmInstanceLock };
         if (MH_STATUS st = MH_OK; GenieStart(gs, hook, SendPortal)) Log(L"genie ready");
         else { (void)st; Log(L"genie unavailable"); }
+        TileSyms ts2{
+            Sym(udwm, sect, ini, L"CTopLevelWindow::OnOffsetUpdated"),
+            Sym(udwm, sect, ini, L"CTopLevelWindow::OnWindowSizeUpdated"),
+            Sym(udwm, sect, ini, L"CTopLevelWindow::OnGlobalTimeUpdated"),
+            Sym(udwm, sect, ini, L"CWindowList::OnWindowDataDestroyed"),
+            gs.RegisterGlobalTime, gs.UnregisterGlobalTime, gs.CreateMatrixTransformProxy, gs.MatrixTransformUpdate, gs.SetTransform,
+            S.FindWindowDataByHwnd, gs.Release, S.DesktopManagerInstance, S.DwmInstanceLock };
+        if (StartTiling(ts2, hook)) Log(L"tiling ready");
+        else Log(L"tiling unavailable");
         if (BlurStart(ini, hook)) Log(L"blur ready");
         else Log(L"blur unavailable");
     }
@@ -589,6 +614,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI DwmxEngineStop(void*) {
     if (g_shared) InterlockedExchange(&g_shared->enginePid, 0);
     g_enabled = false;
     if (g_stopEvent) { SetEvent(g_stopEvent); WaitForSingleObject(g_worker, 5000); }
+    TileStop();
     BlurStop();
     GenieStop();
     AnimStop();
