@@ -24,12 +24,13 @@ using CreateProxy_t = HRESULT(__fastcall*)(void* compositor, void** out);
 using MatrixUpdate_t = HRESULT(__fastcall*)(void* matrix, const float* m3x2);
 using SetTransform_t = HRESULT(__fastcall*)(void* visualProxy, void* transform);
 using FindWD_t = void*(__fastcall*)(void* list, HWND hwnd);
+using StartAnim_t = HRESULT(__fastcall*)(void* dm);
 using Release_t = ULONG(__fastcall*)(void* obj);
 
 // uDWM structures, same build as the rest of dwmx.
 constexpr size_t TLW_PROXY = 0x10, TLW_OWN_TRANSFORM = 0x38, TLW_WD = 0x2c8;
 constexpr size_t WD_HWND = 0x28, WD_RECT = 0x30, WD_TLW = 0x1b8, WD_T3D = 0x1c0, T3D_TIMELINE = 0x140;
-constexpr size_t DM_COMPOSITOR = 0x30, DM_WINDOWLIST = 0x1a8, DM_UITHREAD = 0x468;
+constexpr size_t DM_COMPOSITOR = 0x30, DM_WINDOWLIST = 0x1a8;
 constexpr ULONGLONG HOLD_MAX = 600, AWAY_MAX = 700;   // ms; a dead window manager can't leave windows off screen
 
 TileSyms S;
@@ -121,7 +122,7 @@ bool Begin(Anim& a, char* tlw, char* wd) {
     SetMatrix(a, id);
     if (FAILED(((SetTransform_t)S.SetTransform)(At<void*>(tlw, TLW_PROXY), a.matrix))) { Finish(a); return false; }
     QueryPerformanceCounter(&a.last);
-    PostThreadMessageW(At<DWORD>(dm, DM_UITHREAD), WM_USER, 0, 0);   // what CDesktopManager::PostStartAnimations posts
+    ((StartAnim_t)S.PostStartAnimations)(dm);
     return true;
 }
 

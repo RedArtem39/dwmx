@@ -594,7 +594,7 @@ bool EngineStart(HMODULE self) {
             Sym(udwm, sect, ini, L"CTopLevelWindow::OnWindowSizeUpdated"),
             Sym(udwm, sect, ini, L"CTopLevelWindow::OnGlobalTimeUpdated"),
             Sym(udwm, sect, ini, L"CWindowList::OnWindowDataDestroyed"),
-            gs.RegisterGlobalTime, gs.UnregisterGlobalTime, gs.CreateMatrixTransformProxy, gs.MatrixTransformUpdate, gs.SetTransform,
+            gs.RegisterGlobalTime, gs.UnregisterGlobalTime, Sym(udwm, sect, ini, L"CDesktopManager::PostStartAnimations"), gs.CreateMatrixTransformProxy, gs.MatrixTransformUpdate, gs.SetTransform,
             S.FindWindowDataByHwnd, gs.Release, S.DesktopManagerInstance, S.DwmInstanceLock };
         if (StartTiling(ts2, hook)) Log(L"tiling ready");
         else Log(L"tiling unavailable");

@@ -9,6 +9,7 @@ struct TileSyms {
     void* OnWindowDataDestroyed;    // CWindowList::OnWindowDataDestroyed
     void* RegisterGlobalTime;
     void* UnregisterGlobalTime;
+    void* PostStartAnimations;      // CDesktopManager::PostStartAnimations: wakes the frame loop, only posts a message
     void* CreateMatrixTransformProxy;
     void* MatrixTransformUpdate;
     void* SetTransform;
