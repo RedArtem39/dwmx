@@ -10,6 +10,7 @@
 #include "genie.h"
 #include "blur.h"
 #include "tile.h"
+#include "layerguard.h"
 #include "../third_party/minhook/include/MinHook.h"
 #include <d2d1.h>
 #include <psapi.h>
@@ -415,7 +416,7 @@ DWORD WINAPI Worker(void*) {
             Log(L"config loaded: %zu app rules", g_config.apps.size());
             RefreshAll();
         }
-        BlurProbeTick();
+        BlurProbeTick(); LayerGuardTick();
         for (HWND h : SyncApi()) RefreshWindow(h);
         AcquireSRWLockExclusive(&g_stateLock);
         for (auto it = g_backdropOwner.begin(); it != g_backdropOwner.end();) it = IsWindow(it->second) ? std::next(it) : g_backdropOwner.erase(it);
@@ -596,7 +597,16 @@ bool EngineStart(HMODULE self) {
             Sym(udwm, sect, ini, L"CWindowList::OnWindowDataDestroyed"),
             gs.RegisterGlobalTime, gs.UnregisterGlobalTime, Sym(udwm, sect, ini, L"CDesktopManager::PostStartAnimations"), gs.CreateMatrixTransformProxy, gs.MatrixTransformUpdate, gs.SetTransform,
             S.FindWindowDataByHwnd, gs.Release, S.DesktopManagerInstance, S.DwmInstanceLock };
-        if (StartTiling(ts2, hook)) Log(L"tiling ready");
+        // Moving pictures of real windows is only done with the guard in place.
+        HMODULE core = GetModuleHandleW(L"dwmcore.dll");
+        wchar_t coreSect[64] = L"";
+        if (core) {
+            auto cnt = (IMAGE_NT_HEADERS*)((char*)core + ((IMAGE_DOS_HEADER*)core)->e_lfanew);
+            swprintf(coreSect, 64, L"dwmcore.dll-%08X-%08X", cnt->FileHeader.TimeDateStamp, cnt->OptionalHeader.SizeOfImage);
+        }
+        bool guarded = core && LayerGuardStart(Sym(core, coreSect, ini, L"CDrawingContext::PushOffScreenRenderingLayer"), hook);
+        Log(L"layer guard %s", guarded ? L"on" : L"unavailable");
+        if (guarded && StartTiling(ts2, hook)) Log(L"tiling ready");
         else Log(L"tiling unavailable");
         if (BlurStart(ini, hook)) Log(L"blur ready");
         else Log(L"blur unavailable");

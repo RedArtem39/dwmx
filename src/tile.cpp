@@ -131,8 +131,8 @@ void Push(Anim& a) {
     float w = (float)(r.right - r.left), h = (float)(r.bottom - r.top);
     float m[6] = { 1, 0, 0, 1, a.slideLive ? a.s[0].x : 0, a.slideLive ? a.s[1].x : 0 };
     if (a.rectLive && w > 0 && h > 0) {
-        m[0] = fmaxf(a.e[2].x - a.e[0].x, 1) / w;
-        m[3] = fmaxf(a.e[3].x - a.e[1].x, 1) / h;
+        m[0] = fmaxf(a.e[2].x - a.e[0].x, 8) / w;   // never close to a line: dwmcore can't draw effects without an area
+        m[3] = fmaxf(a.e[3].x - a.e[1].x, 8) / h;
         m[4] += a.e[0].x - r.left;
         m[5] += a.e[1].x - r.top;
     }

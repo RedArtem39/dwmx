@@ -10,7 +10,7 @@ if not exist build\dwmxd mkdir build\dwmxd
 set CF=/nologo /bigobj /permissive- /std:c++20 /EHsc /O2 /W3 /utf-8 /MT /DUNICODE /D_UNICODE /Fo:build\
 set MH=third_party\minhook\src\hook.c third_party\minhook\src\buffer.c third_party\minhook\src\trampoline.c third_party\minhook\src\hde\hde64.c
 
-cl %CF% /LD src\dllmain.cpp src\engine.cpp src\config.cpp src\api.cpp src\material.cpp src\animation.cpp src\genie.cpp src\blur.cpp src\tile.cpp %MH% /Fe:out\dwmx.dll /link user32.lib advapi32.lib d3d11.lib d2d1.lib dxguid.lib windowsapp.lib uxtheme.lib || exit /b 1
+cl %CF% /LD src\dllmain.cpp src\engine.cpp src\config.cpp src\api.cpp src\material.cpp src\animation.cpp src\genie.cpp src\blur.cpp src\tile.cpp src\layerguard.cpp %MH% /Fe:out\dwmx.dll /link user32.lib advapi32.lib d3d11.lib d2d1.lib dxguid.lib windowsapp.lib uxtheme.lib || exit /b 1
 cl %CF% src\dwmxctl.cpp src\portal.cpp /Fe:out\dwmxctl.exe /link dbghelp.lib advapi32.lib || exit /b 1
 cl %CF% tests\dwmxtest.cpp /Fe:out\dwmxtest.exe /link out\dwmx.lib user32.lib gdi32.lib dwmapi.lib d3d11.lib dxgi.lib || exit /b 1
 copy /Y "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\dbghelp.dll" out\ >nul

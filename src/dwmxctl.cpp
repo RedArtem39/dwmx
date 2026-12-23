@@ -159,7 +159,7 @@ static int Symbols() {
     std::vector<Want> core = {
         { L"CExternalEffectGraph::Render" }, { L"CBlurRenderingGraph::`vftable'" },
         { L"CDrawingContext::SetEffectInputToTransparentBlack" }, { L"CDrawingContext::GetWindowBackgroundTreatmentEffectInput" }, { L"CVisual::GetBackdropVisualImage" }, { L"CBackdropVisualImage::CanUseAsEffectInput" }, { L"CDesktopTree::`vftable'" },
-        { L"CDrawListBitmap::GetShaderResourceView" }, { L"CDrawingContext::FlushD2D" }, { L"CDrawListBitmap::GetSize" },
+        { L"CDrawListBitmap::GetShaderResourceView" }, { L"CDrawingContext::FlushD2D" }, { L"CDrawingContext::PushOffScreenRenderingLayer" }, { L"CDrawListBitmap::GetSize" },
     };
     int missing = ResolveModule(h, dir, L"uDWM.dll", udwm) + ResolveModule(h, dir, L"dwmcore.dll", core);
     SymCleanup(h);
