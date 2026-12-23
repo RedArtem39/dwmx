@@ -9,8 +9,13 @@
 #pragma once
 #include <windows.h>
 
+#ifdef DWMX_TILE_TEST   // a running window manager would attach to the test's section
+#define DWMX_TILE_SECTION L"Local\\dwmx-tile-test"
+#define DWMX_TILE_EVENT   L"Local\\dwmx-tile-test-dirty"
+#else
 #define DWMX_TILE_SECTION L"Local\\dwmx-tile-v1"
 #define DWMX_TILE_EVENT   L"Local\\dwmx-tile-dirty-v1"
+#endif
 #define DWMX_TILE_MAGIC   0x454C4954u   // 'TILE'
 #define DWMX_TILE_VERSION 1
 #define DWMX_TILE_SLOTS   256

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Runs src/tile.cpp against a fake uDWM: same structure offsets, recorded calls. Never touches dwm.exe.
-//   cl /std:c++20 /EHsc /utf-8 /DUNICODE /D_UNICODE tests\tiletest.cpp src\tile.cpp user32.lib
+//   cl /std:c++20 /EHsc /utf-8 /DUNICODE /D_UNICODE /DDWMX_TILE_TEST tests\tiletest.cpp src\tile.cpp user32.lib
 #include "../src/tile.h"
 #include "../include/dwmx_tile.h"
 #include <algorithm>
@@ -71,7 +71,6 @@ int main() {
     static char dm[0x500]; static void* dmp = dm; static CRITICAL_SECTION cs; InitializeCriticalSection(&cs);
     At<void*>(dm, 0x30) = dm; At<void*>(dm, 0x1a8) = dm;
     TileSyms s{ (void*)Nop, (void*)Nop, (void*)Nop, (void*)NopWd, (void*)Reg, (void*)Unreg, (void*)Wake, (void*)NewMatrix, (void*)UpdMatrix, (void*)SetTr, (void*)FindWd, (void*)Rel, &dmp, &cs };
-    if (HANDLE live = OpenFileMappingW(FILE_MAP_READ, FALSE, DWMX_TILE_SECTION)) { CloseHandle(live); printf("a real engine is running, not touching its section\n"); return 2; }
     if (!TileStart(s, nullptr, Hook)) return 1;
     sh = (DwmxTileShared*)MapViewOfFile(OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, DWMX_TILE_SECTION), FILE_MAP_ALL_ACCESS, 0, 0, 0);
     RECT A{ 0, 0, 1000, 800 }, B{ 1000, 0, 1500, 400 }, C{ 200, 300, 900, 700 };
